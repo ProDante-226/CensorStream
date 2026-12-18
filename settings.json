@@ -1,0 +1,229 @@
+{
+ "version": 1,
+ "tab": "تشويش قناة",
+ "tools": {
+  "ffmpeg": "ffmpeg",
+  "ytdlp": "yt-dlp"
+ },
+ "geometry": "1536x801+96+96",
+ "pages": {
+  "screen": {
+   "current": 0,
+   "channels": [
+    {
+     "name": "شاشة 1",
+     "vars": {
+      "draw_mouse": true,
+      "adev": "",
+      "display": ":0.0",
+      "rx": "",
+      "ry": "",
+      "rw": "",
+      "rh": ""
+     },
+     "settings": {
+      "vars": {
+       "ip": "224.2.2.2",
+       "port": "1025",
+       "ttl": "16",
+       "pkt": "1316",
+       "vcodec": "libx264",
+       "res": "1280x720",
+       "fps": "20",
+       "vb": "1500",
+       "auto_rate": true,
+       "maxrate": "1500",
+       "bufsize": "3000",
+       "preset": "veryfast",
+       "tune": "zerolatency",
+       "profile": "main",
+       "gop": "40",
+       "cfr": true,
+       "keep_aspect": false,
+       "noaudio": false,
+       "acodec": "aac",
+       "ab": "128",
+       "ar": "44100",
+       "ac": "2"
+      },
+      "extra": ""
+     },
+     "extra": {}
+    }
+   ]
+  },
+  "url": {
+   "current": 0,
+   "channels": [
+    {
+     "name": "رابط 1",
+     "vars": {
+      "url_var": "",
+      "use_ytdlp": true,
+      "pipe_mode": false,
+      "ytdlp_fmt": "best[height<=720]/best",
+      "realtime": true,
+      "reconnect": true,
+      "restart": true,
+      "delay": "3",
+      "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "ytdlp_extra": "",
+      "in_extra": ""
+     },
+     "settings": {
+      "vars": {
+       "ip": "224.2.2.2",
+       "port": "1026",
+       "ttl": "16",
+       "pkt": "1316",
+       "vcodec": "libx264",
+       "res": "الأصلي",
+       "fps": "الأصلي",
+       "vb": "1500",
+       "auto_rate": true,
+       "maxrate": "1500",
+       "bufsize": "3000",
+       "preset": "veryfast",
+       "tune": "zerolatency",
+       "profile": "main",
+       "gop": "40",
+       "cfr": true,
+       "keep_aspect": true,
+       "noaudio": false,
+       "acodec": "aac",
+       "ab": "128",
+       "ar": "44100",
+       "ac": "2"
+      },
+      "extra": ""
+     },
+     "extra": {}
+    }
+   ]
+  },
+  "playlist": {
+   "current": 0,
+   "channels": [
+    {
+     "name": "قائمة 1",
+     "vars": {
+      "loop": true,
+      "shuffle": false,
+      "continuous": true,
+      "realtime": true
+     },
+     "settings": {
+      "vars": {
+       "ip": "224.2.2.2",
+       "port": "1027",
+       "ttl": "16",
+       "pkt": "1316",
+       "vcodec": "libx264",
+       "res": "1280x720",
+       "fps": "الأصلي",
+       "vb": "800",
+       "auto_rate": true,
+       "maxrate": "800",
+       "bufsize": "1600",
+       "preset": "veryfast",
+       "tune": "zerolatency",
+       "profile": "main",
+       "gop": "40",
+       "cfr": true,
+       "keep_aspect": true,
+       "noaudio": false,
+       "acodec": "aac",
+       "ab": "128",
+       "ar": "44100",
+       "ac": "2"
+      },
+      "extra": ""
+     },
+     "extra": {
+      "files": []
+     }
+    }
+   ]
+  },
+  "censor": {
+   "current": 0,
+   "channels": [
+    {
+     "name": "تشويش 1",
+     "vars": {
+      "src_mode": "جهاز التقاط (HDMI-USB)",
+      "dev_index": "0",
+      "backend": "تلقائي",
+      "cap_w": "0",
+      "cap_h": "0",
+      "cap_fps": "0",
+      "adev": "",
+      "file_path": "",
+      "file_loop": true,
+      "file_realtime": true,
+      "cap_fourcc": "تلقائي",
+      "audio_sync": "ساعة الحائط + تصحيح خفيف",
+      "split_audio": false,
+      "delay_sec": "4",
+      "av_trim_ms": "0",
+      "target_mode": "كود عشوائي (a-z / A-Z)",
+      "patterns": "",
+      "regex": true,
+      "code_min": "8",
+      "code_max": "16",
+      "allow_mixed": true,
+      "code_pad": "0",
+      "exclude": "",
+      "margin": "4",
+      "kernel": "51",
+      "blur_type": "GaussianBlur",
+      "passes": "2",
+      "blur_strength": "100",
+      "static_only": true,
+      "static_px": "16",
+      "static_need": "2",
+      "max_tilt": "8",
+      "langs": "en",
+      "ocr_every": "4",
+      "min_conf": "0.3",
+      "ocr_max_w": "640",
+      "gpu": true,
+      "save_verify": false,
+      "hold_sec": "2"
+     },
+     "settings": {
+      "vars": {
+       "ip": "224.2.2.2",
+       "port": "1028",
+       "ttl": "16",
+       "pkt": "1316",
+       "vcodec": "libx264",
+       "res": "1280x720",
+       "fps": "25",
+       "vb": "1500",
+       "auto_rate": true,
+       "maxrate": "1500",
+       "bufsize": "3000",
+       "preset": "veryfast",
+       "tune": "zerolatency",
+       "profile": "main",
+       "gop": "40",
+       "cfr": true,
+       "keep_aspect": true,
+       "noaudio": false,
+       "acodec": "aac",
+       "ab": "128",
+       "ar": "44100",
+       "ac": "2"
+      },
+      "extra": ""
+     },
+     "extra": {
+      "ignore_regions": [],
+      "blur_regions": []
+     }
+    }
+   ]
+  }
+ }
+}
