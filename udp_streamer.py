@@ -22,6 +22,7 @@ import shlex
 import queue
 import random
 import shutil
+import tempfile
 import threading
 import time
 import io
@@ -488,6 +489,363 @@ def cw(n):
     return int(n * 8.5) + 16
 
 
+def short_file(name, limit=64):
+    """تقصير اسم ملف طويل مع إبقاء بدايته ونهايته."""
+    s = str(name or "")
+    if len(s) <= limit:
+        return s
+    head = max(8, (limit - 1) // 2)
+    tail = max(8, limit - 1 - head)
+    return s[:head] + "…" + s[-tail:]
+
+
+def parse_bitrate_kbps(text):
+    """استخراج البِتريت الفعلي (kb/s) من سطر إحصاءات ffmpeg مثل bitrate= 812.3kbits/s."""
+    m = re.search(r"bitrate=\s*([0-9]+(?:\.[0-9]+)?)\s*([kKmM])?bits/s", str(text or ""))
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return None
+    if (m.group(2) or "k").lower() == "m":
+        val *= 1000.0
+    return val if val > 0 else None
+
+
+# ----------------------------------------------------------------------------
+# تعديلات الفيديو لقناة قائمة التشغيل (لوجو + بيانات العرض + إعلان متحرك)
+# ----------------------------------------------------------------------------
+# اتجاهات حركة سطر الإعلان: (المفتاح المحفوظ في الإعدادات، النص المعروض في القائمة)
+OVERLAY_TICKER_DIRS = [
+    ("rtl", "من اليمين إلى اليسار"),
+    ("ltr", "من اليسار إلى اليمين"),
+    ("up", "من الأسفل إلى الأعلى"),
+    ("down", "من الأعلى إلى الأسفل"),
+]
+
+
+def default_overlay_config():
+    """الإعدادات الافتراضية لتعديلات الفيديو (كلها معطلة حتى يفعّلها المستخدم من زر «التعديلات»)."""
+    return {
+        "logo": {"enabled": False, "path": "", "x": 20, "y": 20, "scale": 100},
+        "info": {
+            "enabled": False,
+            "name": {"enabled": True, "x": 20, "y": 20, "size": 28, "color": "#ffffff"},
+            "next": {"enabled": True, "x": 20, "y": 60, "size": 24, "color": "#ffd166"},
+            "countdown": {"enabled": True, "x": 20, "y": 100, "size": 28, "color": "#ff5c5c"},
+        },
+        "ticker": {"enabled": False, "text": "", "x": 0, "y": 660, "size": 30,
+                   "color": "#ffffff", "speed": 120, "direction": "rtl"},
+    }
+
+
+def _ov_bool(v, default=False):
+    if isinstance(v, bool):
+        return v
+    if v is None:
+        return default
+    if isinstance(v, (int, float)):
+        return bool(v)
+    s = str(v).strip().lower()
+    if s in ("1", "true", "yes", "on", "نعم"):
+        return True
+    if s in ("0", "false", "no", "off", "لا", ""):
+        return False
+    return default
+
+
+def _ov_int(v, default, lo, hi):
+    try:
+        if isinstance(v, bool):
+            raise ValueError
+        n = int(round(float(str(v).strip())))
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def normalize_overlay_color(v, default="#ffffff"):
+    """توحيد لون الخط إلى صيغة #rrggbb (يقبل #rgb أو #rrggbb أو بدون #)."""
+    s = str(v or "").strip()
+    m = re.fullmatch(r"#?([0-9a-fA-F]{6})", s)
+    if m:
+        return "#" + m.group(1).lower()
+    m = re.fullmatch(r"#?([0-9a-fA-F]{3})", s)
+    if m:
+        return "#" + "".join(ch * 2 for ch in m.group(1)).lower()
+    return default
+
+
+def overlay_ff_color(color):
+    """تحويل اللون إلى الصيغة التي يقبلها ffmpeg (0xRRGGBB)."""
+    return "0x" + normalize_overlay_color(color).lstrip("#")
+
+
+def normalize_overlay_config(raw):
+    """تنظيف/تصحيح إعدادات التعديلات القادمة من settings.json أو من نافذة التعديلات."""
+    d = default_overlay_config()
+    if not isinstance(raw, dict):
+        return d
+    lg = raw.get("logo") if isinstance(raw.get("logo"), dict) else {}
+    d["logo"] = {
+        "enabled": _ov_bool(lg.get("enabled"), False),
+        "path": str(lg.get("path") or "").strip(),
+        "x": _ov_int(lg.get("x"), 20, -4000, 10000),
+        "y": _ov_int(lg.get("y"), 20, -4000, 10000),
+        "scale": _ov_int(lg.get("scale"), 100, 1, 500),
+    }
+    info_raw = raw.get("info") if isinstance(raw.get("info"), dict) else {}
+    info = {"enabled": _ov_bool(info_raw.get("enabled"), False)}
+    for key in ("name", "next", "countdown"):
+        dd = d["info"][key]
+        it = info_raw.get(key) if isinstance(info_raw.get(key), dict) else {}
+        info[key] = {
+            "enabled": _ov_bool(it.get("enabled"), dd["enabled"]),
+            "x": _ov_int(it.get("x"), dd["x"], -4000, 10000),
+            "y": _ov_int(it.get("y"), dd["y"], -4000, 10000),
+            "size": _ov_int(it.get("size"), dd["size"], 4, 400),
+            "color": normalize_overlay_color(it.get("color"), dd["color"]),
+        }
+    d["info"] = info
+    tk_raw = raw.get("ticker") if isinstance(raw.get("ticker"), dict) else {}
+    dt = d["ticker"]
+    dirs = {k for k, _ in OVERLAY_TICKER_DIRS}
+    direction = str(tk_raw.get("direction") or "rtl").strip().lower()
+    if direction not in dirs:
+        direction = "rtl"
+    d["ticker"] = {
+        "enabled": _ov_bool(tk_raw.get("enabled"), False),
+        "text": str(tk_raw.get("text") or "").replace("\r", " ").replace("\n", " ").strip(),
+        "x": _ov_int(tk_raw.get("x"), dt["x"], -4000, 10000),
+        "y": _ov_int(tk_raw.get("y"), dt["y"], -4000, 10000),
+        "size": _ov_int(tk_raw.get("size"), dt["size"], 4, 400),
+        "color": normalize_overlay_color(tk_raw.get("color"), dt["color"]),
+        "speed": _ov_int(tk_raw.get("speed"), dt["speed"], 1, 3000),
+        "direction": direction,
+    }
+    return d
+
+
+def overlays_active(ov):
+    """هل توجد أي تعديلات مفعّلة فعلياً (لتفعيل فلتر ffmpeg)؟"""
+    cfg = normalize_overlay_config(ov)
+    return bool(cfg["logo"]["enabled"] or cfg["info"]["enabled"] or cfg["ticker"]["enabled"])
+
+
+_MEDIA_EXT_RE = re.compile(r"\.(?:mp4|mkv|avi|mov|flv|wmv|webm|ts|m4v|mpg|mpeg|m2ts|mts|3gp|ogv|vob|rm|rmvb)$",
+                           re.I)
+
+
+def overlay_display_name(name):
+    """اسم الفيديو المعروض في «بيانات العرض» بدون امتداد الملف (.mp4/.mkv/...)."""
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    return _MEDIA_EXT_RE.sub("", s)
+
+
+def next_playlist_name(order, idx, loop):
+    """اسم الملف التالي في قائمة التشغيل (يتجاوز الملفات غير الموجودة) أو None إن لم يوجد."""
+    n = len(order or [])
+    if n <= 0:
+        return None
+    limit = n if loop else n - 1
+    for step in range(1, limit + 1):
+        j = idx + step
+        if j >= n:
+            if not loop:
+                break
+            j %= n
+        cand = str(order[j])
+        if os.path.isfile(cand):
+            return os.path.basename(cand)
+    return None
+
+
+def overlay_fontfile():
+    """اختيار ملف خط يدعم العربية والإنجليزية إن وُجد."""
+    cands = []
+    if IS_WIN:
+        cands = [r"C:\Windows\Fonts\arial.ttf", r"C:\Windows\Fonts\tahoma.ttf",
+                 r"C:\Windows\Fonts\segoeui.ttf"]
+    cands += ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+              "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+              "/System/Library/Fonts/Supplemental/Arial.ttf"]
+    for p in cands:
+        try:
+            if os.path.isfile(p):
+                return p
+        except OSError:
+            continue
+    return ""
+
+
+def image_dimensions(path):
+    """أبعاد صورة (عرض، ارتفاع) عبر Pillow إن وُجدت أو Tk."""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            return int(im.width), int(im.height)
+    except Exception:  # noqa
+        pass
+    try:
+        img = tk.PhotoImage(file=path)
+        return int(img.width()), int(img.height())
+    except Exception:  # noqa
+        return None
+
+
+def _ff_path_quote(p):
+    """تهريب مسار داخل فلاتر ffmpeg (علامات اقتباس مفردة + هروب النقطتين)."""
+    s = str(p).replace("\\", "/").replace(":", "\\:")
+    return "'" + s + "'"
+
+
+def overlay_countdown_expr(duration):
+    """تعبير drawtext لعدّ عكسي حتى نهاية الفيديو بصيغة mm:ss (أو hh:mm:ss للفيديوهات الطويلة)."""
+    dur = float(duration)
+    rem = f"max(0\\,{dur:g}-t)"
+    if dur >= 3600:
+        h = f"trunc({rem}/3600)"
+        m = f"trunc(mod(trunc({rem}/60)\\,60))"
+        s = f"trunc(mod({rem}\\,60))"
+        return (f"%{{eif\\:{h}\\:d\\:2}}\\:%{{eif\\:{m}\\:d\\:2}}"
+                f"\\:%{{eif\\:{s}\\:d\\:2}}")
+    m = f"trunc({rem}/60)"
+    s = f"trunc(mod({rem}\\,60))"
+    return f"%{{eif\\:{m}\\:d\\:2}}\\:%{{eif\\:{s}\\:d\\:2}}"
+
+
+def _overlay_drawtext(fontfile, color, size, x, y, textfile=None, text_expr=None):
+    """بناء فلتر drawtext واحد (نص من ملف مؤقت أو تعبير، لون، حجم، إحداثيات)."""
+    opts = []
+    if fontfile:
+        opts.append("fontfile=" + _ff_path_quote(fontfile))
+    if textfile is not None:
+        opts.append("textfile=" + _ff_path_quote(textfile))
+    else:
+        opts.append("text='" + str(text_expr) + "'")
+    opts.append("fontcolor=" + overlay_ff_color(color))
+    opts.append("fontsize=" + str(int(size)))
+    opts.append("x=" + str(int(x)))
+    opts.append("y=" + str(int(y)))
+    return "drawtext=" + ":".join(opts)
+
+
+def _overlay_ticker_drawtext(tk_cfg, textfile, fontfile):
+    """فلتر drawtext لسطر الإعلان المتحرك (الحركة عبر تعبير x/y يعتمد على الزمن t)."""
+    direction = tk_cfg.get("direction", "rtl")
+    speed = int(tk_cfg.get("speed", 120))
+    x0, y0 = int(tk_cfg.get("x", 0)), int(tk_cfg.get("y", 660))
+    if direction == "rtl":
+        x, y = f"'w-mod(t*{speed},w+tw)'", str(y0)
+    elif direction == "ltr":
+        x, y = f"'-tw+mod(t*{speed},w+tw)'", str(y0)
+    elif direction == "up":
+        x, y = str(x0), f"'h-mod(t*{speed},h+th)'"
+    else:  # down
+        x, y = str(x0), f"'-th+mod(t*{speed},h+th)'"
+    opts = []
+    if fontfile:
+        opts.append("fontfile=" + _ff_path_quote(fontfile))
+    opts.append("textfile=" + _ff_path_quote(textfile))
+    opts.append("fontcolor=" + overlay_ff_color(tk_cfg.get("color", "#ffffff")))
+    opts.append("fontsize=" + str(int(tk_cfg.get("size", 30))))
+    opts.append("x=" + x)
+    opts.append("y=" + y)
+    return "drawtext=" + ":".join(opts)
+
+
+def build_overlay_graph(ov, base_vf="", now_name=None, next_name=None, duration=None,
+                        logo_index=1, fontfile=None):
+    """بناء فلتر ffmpeg (filter_complex) لتعديلات الفيديو.
+    يرجع (graph, temp_files, logo_path)؛ graph = "" إذا لم توجد أي تعديلات مفعّلة.
+    - اللوجو: منفذ إدخال إضافي رقم logo_index (صورة) يُكبَّر/يصغَّر ثم يُركَّب فوق الفيديو.
+    - بيانات العرض: اسم الفيديو الحالي، اسم الفيديو التالي، وعدّ عكسي حتى نهاية الفيديو (drawtext).
+    - الإعلان: سطر نصي متحرك باتجاه محدد (drawtext بإحداثيات متحركة).
+    """
+    cfg = normalize_overlay_config(ov)
+    lg, info, tk_cfg = cfg["logo"], cfg["info"], cfg["ticker"]
+    logo_path = ""
+    if lg["enabled"] and lg["path"]:
+        try:
+            if os.path.isfile(lg["path"]):
+                logo_path = lg["path"]
+        except OSError:
+            logo_path = ""
+    draw_items = []  # (نوع, بيانات, إعدادات العنصر)
+    if info["enabled"]:
+        if info["name"]["enabled"] and now_name:
+            draw_items.append(("text", overlay_display_name(now_name), info["name"]))
+        if info["next"]["enabled"]:
+            nxt = overlay_display_name(next_name) if next_name else "—"
+            draw_items.append(("text", nxt, info["next"]))
+        if info["countdown"]["enabled"] and duration is not None:
+            try:
+                dur_v = float(duration)
+            except (TypeError, ValueError):
+                dur_v = 0.0
+            if dur_v > 0:
+                draw_items.append(("countdown", dur_v, info["countdown"]))
+    ticker_on = bool(tk_cfg["enabled"] and str(tk_cfg["text"]).strip())
+    if not logo_path and not draw_items and not ticker_on:
+        return "", [], ""
+
+    font = overlay_fontfile() if fontfile is None else fontfile
+    tmp_files = []
+    tmpdir = {"d": None}
+
+    def write_text(s):
+        if tmpdir["d"] is None:
+            tmpdir["d"] = tempfile.mkdtemp(prefix="udp_ov_")
+        p = os.path.join(tmpdir["d"], f"text{len(tmp_files) + 1}.txt")
+        txt = str(s).replace("\r", " ").replace("\n", " ").strip()
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(txt)
+        tmp_files.append(p)
+        return p
+
+    dts = []
+    for kind, data, it in draw_items:
+        if kind == "countdown":
+            dts.append(_overlay_drawtext(font, it["color"], it["size"], it["x"], it["y"],
+                                         text_expr=overlay_countdown_expr(data)))
+        else:
+            tf = write_text(data)
+            dts.append(_overlay_drawtext(font, it["color"], it["size"], it["x"], it["y"],
+                                         textfile=tf))
+    if ticker_on:
+        tf = write_text(tk_cfg["text"])
+        dts.append(_overlay_ticker_drawtext(tk_cfg, tf, font))
+
+    total = int(bool(base_vf)) + int(bool(logo_path)) + int(bool(dts))
+    step = [0]
+
+    def next_label():
+        step[0] += 1
+        return "[vout]" if step[0] == total else f"[v{step[0]}]"
+
+    parts = []
+    cur = "[0:v:0]"
+    if base_vf:
+        o = next_label()
+        parts.append(f"{cur}{base_vf}{o}")
+        cur = o
+    if logo_path:
+        pct = lg["scale"] / 100.0
+        k = f"{pct:.4f}".rstrip("0").rstrip(".") or "1"
+        parts.append(f"[{int(logo_index)}:v]scale=iw*{k}:ih*{k}[logo]")
+        o = next_label()
+        parts.append(f"{cur}[logo]overlay=x={lg['x']}:y={lg['y']}:format=auto{o}")
+        cur = o
+    if dts:
+        o = next_label()
+        parts.append(cur + ",".join(dts) + o)
+        cur = o
+    return ";".join(parts), tmp_files, logo_path
+
+
 def lbl(parent, text="", color=TEXT, size=13, bold=False, **kw):
     return ctk.CTkLabel(parent, text=text, text_color=color, font=font(size, bold), **kw)
 
@@ -819,6 +1177,10 @@ class BaseTab(ctk.CTkFrame):
         self.status_var = tk.StringVar(value="○ متوقف")
         self.stat_var = tk.StringVar(value="")
         self.now_var = tk.StringVar(value="—")
+        # تعديلات الفيديو (لوجو / بيانات العرض / إعلان) — تُدار من زر «✎ التعديلات»
+        self._ov = default_overlay_config()
+        self._edits_dlg = None
+        self._ov_tmp = []
 
         opt = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
         opt.pack(fill="x", pady=(2, 6))
@@ -831,6 +1193,9 @@ class BaseTab(ctk.CTkFrame):
         self.btn_stop = btn(ctl, "■  إيقاف", self.stop, "danger", width=110, height=36, state="disabled")
         self.btn_stop.configure(fg_color="#3a1c1c")
         self.btn_stop.pack(side="left", padx=3)
+        # زر «التعديلات» بجانب زر الإيقاف في كل الصفحات (يفتح نافذة اللوجو/بيانات العرض/الإعلان)
+        self.btn_edits = btn(ctl, "✎  التعديلات", self.open_edits, "primary", width=110, height=36)
+        self.btn_edits.pack(side="left", padx=3)
         self.build_controls(ctl)
         self.status_lbl = lbl(ctl, textvariable=self.status_var, color=MUTED, size=14, bold=True)
         self.status_lbl.pack(side="left", padx=14)
@@ -872,14 +1237,85 @@ class BaseTab(ctk.CTkFrame):
     def on_running_changed(self, running):
         pass
 
+    def on_now_changed(self, value):
+        """يُستدعى عند تغيّر اسم الملف/المصدر الحالي للقناة (تُستخدم لتحديث صف القناة فقط)."""
+        pass
+
+    def on_stat_changed(self, value):
+        """يُستدعى عند تغيّر سطر إحصاءات ffmpeg للقناة (FPS/البيتريت...) لتحديث صف القناة فقط."""
+        pass
+
+    # ---- تعديلات الفيديو (لوجو / بيانات العرض / إعلان) — مشتركة بين كل الصفحات
+    def open_edits(self):
+        """فتح نافذة «التعديلات» (اللوجو / بيانات العرض / إعلان) الخاصة بهذه القناة."""
+        dlg = getattr(self, "_edits_dlg", None)
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.deiconify()
+                    dlg.lift()
+                    dlg.focus_force()
+                    return
+            except Exception:  # noqa
+                pass
+        try:
+            self._edits_dlg = PlaylistEditsDialog(self)
+        except Exception as e:  # noqa
+            show_msg(self, "التعديلات", f"تعذر فتح نافذة التعديلات:\n{e}")
+
+    def overlay_config(self):
+        """نسخة نظيفة من إعدادات تعديلات الفيديو المحفوظة لهذه القناة."""
+        return normalize_overlay_config(getattr(self, "_ov", None))
+
+    def set_overlay_config(self, cfg):
+        """حفظ إعدادات تعديلات الفيديو (تُستخدم عند بدء البث وتُحفظ في settings.json)."""
+        self._ov = normalize_overlay_config(cfg)
+
+    def _cleanup_overlay_tmp(self):
+        """حذف الملفات المؤقتة لنصوص الفلاتر بعد انتهاء الترميز."""
+        paths = list(getattr(self, "_ov_tmp", []) or [])
+        self._ov_tmp = []
+        dirs = set()
+        for p in paths:
+            try:
+                if p and os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+            try:
+                dirs.add(os.path.dirname(p))
+            except Exception:  # noqa
+                pass
+        for d in dirs:
+            try:
+                if os.path.basename(d).startswith("udp_ov_"):
+                    os.rmdir(d)
+            except OSError:
+                pass
+
+    def _build_overlay(self, base_vf, now_name=None, next_name=None, duration=None, logo_index=1):
+        """بناء فلتر تعديلات الفيديو وتسجيل الملفات المؤقتة لتنظيفها بعد الترميز.
+        يرجع (graph, logo_path)؛ graph = "" إذا لم تكن هناك تعديلات مفعّلة."""
+        graph, tmp_files, logo_path = build_overlay_graph(
+            self.overlay_config(), base_vf, now_name, next_name, duration,
+            logo_index=logo_index, fontfile=None)
+        if tmp_files:
+            self._ov_tmp = list(getattr(self, "_ov_tmp", []) or []) + list(tmp_files)
+        return graph, logo_path
+
     # ---- حفظ/استرجاع الإعدادات (القيم الإضافية غير المخزّنة في متغيرات tk)
     def extra_settings(self):
         """قيم إضافية خاصة بالقناة تُحفظ في settings.json (تُعاد كتابتها في الفئات الفرعية)."""
-        return {}
+        return {"overlay": self.overlay_config()}
 
     def apply_extra_settings(self, data):
         """استرجاع القيم الإضافية المحفوظة (data = قاموس قد يكون فارغاً/ناقصاً)."""
-        pass
+        if isinstance(data, dict):
+            ov = data.get("overlay")
+            if isinstance(ov, dict):
+                self._ov = normalize_overlay_config(ov)
+            else:
+                self._ov = default_overlay_config()
 
     def collect(self):
         cfg = SimpleNamespace()
@@ -892,6 +1328,14 @@ class BaseTab(ctk.CTkFrame):
             cfg.extra = split_args(self.settings.extra.get())
         except ValueError:
             raise ValueError("الوسائط الإضافية غير صحيحة (علامات اقتباس ناقصة)")
+        ov = self.overlay_config()
+        lg = ov["logo"]
+        if lg["enabled"]:
+            if not lg["path"]:
+                raise ValueError("فعّلت اللوجو في «التعديلات» لكن لم تختر ملف صورة. اختر صورة للوجو أو ألغِ تفعيله.")
+            if not os.path.isfile(lg["path"]):
+                raise ValueError(f"ملف اللوجو غير موجود:\n{lg['path']}\nاختر صورة أخرى من زر «التعديلات».")
+        self._ov = ov
         return cfg
 
     def run_job(self, cfg):
@@ -992,6 +1436,16 @@ class BaseTab(ctk.CTkFrame):
         self.app.refresh_title(self)
 
     def destroy(self):
+        # إغلاق نافذة التعديلات إن كانت مفتوحة لهذه القناة
+        dlg = getattr(self, "_edits_dlg", None)
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.destroy()
+            except Exception:  # noqa
+                pass
+            self._edits_dlg = None
+        self._cleanup_overlay_tmp()
         # إلغاء مؤقّت pump قبل حذف القناة حتى لا يُستدعى على عنصر محذوف (استرجاع الافتراضيات/إعادة بناء القنوات)
         job = getattr(self, "_pump_job", None)
         if job is not None:
@@ -1019,13 +1473,19 @@ class BaseTab(ctk.CTkFrame):
                 elif kind == "stat":
                     last_stat = val
                 elif kind == "now":
-                    self.now_var.set(val[:220])
+                    val = str(val)[:220]
+                    if self.now_var.get() != val:
+                        self.now_var.set(val)
+                        self.on_now_changed(val)
                 elif kind == "state":
                     self.set_running(val)
         except queue.Empty:
             pass
         if last_stat is not None:
-            self.stat_var.set(last_stat[:140])
+            sval = last_stat[:140]
+            if self.stat_var.get() != sval:
+                self.stat_var.set(sval)
+                self.on_stat_changed(sval)
         if logs:
             self.append_logs(logs[-300:])
         self._pump_job = self.after(150, self.pump)
@@ -1151,7 +1611,15 @@ class ScreenTab(BaseTab):
             raise RuntimeError("التقاط الشاشة مدعوم على ويندوز ولينكس فقط في هذا البرنامج")
 
         vf = build_vf(s, with_fps=False)
-        if vf:
+        # تعديلات الفيديو (لوجو/بيانات العرض/إعلان): اللوجو إدخال إضافي بعد إدخال الصوت إن وُجد
+        # (الشاشة بلا مدة معروفة، لذا يظهر الاسم «الشاشة» و«—» للتالي ولا يظهر عدّ عكسي)
+        graph, logo_path = self._build_overlay(vf, "الشاشة", None, None,
+                                               logo_index=(2 if cfg.adev else 1))
+        if logo_path:
+            cmd += ["-i", logo_path]
+        if graph:
+            cmd += ["-filter_complex", graph, "-map", "[vout]"]
+        elif vf:
             cmd += ["-vf", vf]
         cmd += s.vargs
         cmd += s.aargs if (cfg.adev and not s.noaudio) else ["-an"]
@@ -1159,7 +1627,10 @@ class ScreenTab(BaseTab):
         cmd += ["-f", "mpegts", s.url]
 
         self.q.put(("now", "الشاشة"))
-        rc = self.run_proc(cmd)
+        try:
+            rc = self.run_proc(cmd)
+        finally:
+            self._cleanup_overlay_tmp()
         if not self.stop_event.is_set():
             self.q.put(("log", f"توقف ffmpeg (الكود {rc})"))
 
@@ -1317,11 +1788,18 @@ class UrlTab(BaseTab):
                 cmd += ["-user_agent", cfg.ua]
             cmd += cfg.in_extra
             cmd += ["-i", u]
-        cmd += ["-map", "0:v:0?"]
+        vf = build_vf(s, with_fps=True)
+        # تعديلات الفيديو: اللوجو إدخال إضافي بعد كل روابط المصدر (الرابط بلا تالٍ/مدة معروفة)
+        graph, logo_path = self._build_overlay(vf, cfg.url, None, None, logo_index=len(urls))
+        if logo_path:
+            cmd += ["-i", logo_path]
+        if graph:
+            cmd += ["-filter_complex", graph, "-map", "[vout]"]
+        else:
+            cmd += ["-map", "0:v:0?"]
         if not s.noaudio:
             cmd += ["-map", "1:a:0?" if len(urls) > 1 else "0:a:0?"]
-        vf = build_vf(s, with_fps=True)
-        if vf:
+        if (not graph) and vf:
             cmd += ["-vf", vf]
         cmd += s.vargs + s.aargs + cfg.extra + ["-f", "mpegts", s.url]
         return cmd
@@ -1336,11 +1814,18 @@ class UrlTab(BaseTab):
             fcmd += ["-re"]
         fcmd += cfg.in_extra
         fcmd += ["-i", "pipe:0"]
-        fcmd += ["-map", "0:v:0?"]
+        vf = build_vf(s, with_fps=True)
+        # تعديلات الفيديو: اللوجو إدخال إضافي بعد pipe:0
+        graph, logo_path = self._build_overlay(vf, cfg.url, None, None, logo_index=1)
+        if logo_path:
+            fcmd += ["-i", logo_path]
+        if graph:
+            fcmd += ["-filter_complex", graph, "-map", "[vout]"]
+        else:
+            fcmd += ["-map", "0:v:0?"]
         if not s.noaudio:
             fcmd += ["-map", "0:a:0?"]
-        vf = build_vf(s, with_fps=True)
-        if vf:
+        if (not graph) and vf:
             fcmd += ["-vf", vf]
         fcmd += s.vargs + s.aargs + cfg.extra + ["-f", "mpegts", s.url]
         return ycmd, fcmd
@@ -1427,7 +1912,10 @@ class UrlTab(BaseTab):
             self.q.put(("now", cfg.url[:70]))
             t0 = time.time()
             if cfg.pipe_mode:
-                rc = self.run_pipe(cfg)
+                try:
+                    rc = self.run_pipe(cfg)
+                finally:
+                    self._cleanup_overlay_tmp()
             else:
                 urls = [cfg.url]
                 if needs_ytdlp(cfg.url, cfg.use_ytdlp):
@@ -1438,7 +1926,10 @@ class UrlTab(BaseTab):
                         urls = res
                     else:
                         self.q.put(("log", "تعذّر استخراج الرابط عبر yt-dlp، سأجرّب الرابط مباشرة مع ffmpeg"))
-                rc = self.run_proc(self.build_cmd(cfg, urls))
+                try:
+                    rc = self.run_proc(self.build_cmd(cfg, urls))
+                finally:
+                    self._cleanup_overlay_tmp()
             if self.stop_event.is_set():
                 break
             ran = time.time() - t0
@@ -1465,6 +1956,10 @@ class PlaylistTab(BaseTab):
     DEFAULT_VB = 800
     DEFAULT_RES = "1280x720"
     DEFAULT_ASPECT = True
+    SIDEBAR_W = 520
+    SIDEBAR_H = 300
+    SIDEBAR_MIN = 360
+    SIDEBAR_MAX = 920
 
     def build_options(self, parent):
         card = Card(parent, "قائمة الفيديوهات (تُشغَّل بالترتيب)")
@@ -1474,13 +1969,52 @@ class PlaylistTab(BaseTab):
         self.shuffle = tk.BooleanVar(value=False)
         self.continuous = tk.BooleanVar(value=True)
         self.realtime = tk.BooleanVar(value=True)
+        self._skip_dir = 1  # اتجاه زر التالي/السابق للقناة (1 = تالٍ، -1 = سابق)
+        self._side_w = self.SIDEBAR_W
+        self._drag_x = None
+        self._drag_w = 0
+        self._panel_sig = None
+        self._panel_rows = []
+        self._panel_tick = 0
 
-        body = ctk.CTkFrame(box, fg_color="transparent")
-        body.pack(fill="x", padx=4, pady=2)
+        main = ctk.CTkFrame(box, fg_color="transparent")
+        main.pack(fill="x", padx=4, pady=2)
+        self._main_box = main
+
+        # شريط جانبي أيسر كبير: كل قنوات قائمة التشغيل مع أزرار التشغيل/الإيقاف والتنقل واسم الملف الحالي
+        side = ctk.CTkFrame(main, fg_color=CARD, border_color=BORDER, border_width=1,
+                            corner_radius=8, width=self._side_w, height=self.SIDEBAR_H)
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+        self._side = side
+        hdr = ctk.CTkFrame(side, fg_color="transparent")
+        hdr.pack(fill="x", padx=6, pady=(5, 1))
+        self.ch_count_var = tk.StringVar(value="قنوات قائمة التشغيل")
+        lbl(hdr, textvariable=self.ch_count_var, color=ACCENT, size=12, bold=True).pack(side="left", padx=2)
+        btn(hdr, "⟳", self.refresh_channels_panel, "neutral", width=28, height=22).pack(side="right")
+        self.ch_panel = ctk.CTkScrollableFrame(side, fg_color="transparent", corner_radius=0,
+                                               scrollbar_button_color=GRAY,
+                                               scrollbar_button_hover_color=ACCENT)
+        self.ch_panel.pack(fill="both", expand=True, padx=2, pady=(0, 4))
+
+        # مقبض فاصل قابل للسحب: يتحكم المستخدم بعرض الشريط الجانبي (نقر مزدوج = العرض الافتراضي)
+        handle = tk.Frame(main, width=8, bg=BORDER, cursor="sb_h_double_arrow",
+                          highlightthickness=0, bd=0)
+        handle.pack(side="left", fill="y", padx=1)
+        self._handle = handle
+        handle.bind("<Enter>", lambda e: handle.configure(bg=ACCENT))
+        handle.bind("<Leave>", lambda e: handle.configure(bg=BORDER))
+        handle.bind("<Button-1>", self._drag_start)
+        handle.bind("<B1-Motion>", self._drag_move)
+        handle.bind("<ButtonRelease-1>", self._drag_end)
+        handle.bind("<Double-Button-1>", lambda e: self._set_sidebar_width(self.SIDEBAR_W))
+
+        body = ctk.CTkFrame(main, fg_color="transparent")
+        body.pack(side="left", fill="both", expand=True)
         lf = ctk.CTkFrame(body, fg_color=FIELD, border_color=BORDER, border_width=1, corner_radius=8)
         lf.pack(side="left", fill="both", expand=True)
         # tk.Listbox الأصلي (سريع حتى مع مئات الملفات)
-        self.lb = tk.Listbox(lf, height=6, selectmode="extended", activestyle="none", bg="#0a0a0d", fg=TEXT,
+        self.lb = tk.Listbox(lf, height=8, selectmode="extended", activestyle="none", bg="#0a0a0d", fg=TEXT,
                              selectbackground=ACCENT, selectforeground="#ffffff", bd=0,
                              highlightthickness=0, relief="flat",
                              font=("Segoe UI", 10) if IS_WIN else "TkDefaultFont")
@@ -1492,7 +2026,7 @@ class PlaylistTab(BaseTab):
         bt = ctk.CTkFrame(body, fg_color="transparent")
         bt.pack(side="left", padx=(8, 0))
         for text, cmd in (("إضافة ملفات", self.add_files), ("إضافة مجلد", self.add_folder),
-                          ("حذف المحدد", self.remove_sel), ("مسح الكل", lambda: self.lb.delete(0, "end")),
+                          ("حذف المحدد", self.remove_sel), ("مسح الكل", self.clear_files),
                           ("▲ أعلى", lambda: self.move(-1)), ("▼ أسفل", lambda: self.move(1))):
             btn(bt, text, cmd, "neutral", width=110, height=26).pack(pady=1)
 
@@ -1504,32 +2038,364 @@ class PlaylistTab(BaseTab):
         chk(op, "بث متصل بدون انقطاع بين الملفات", self.continuous).pack(side="left", padx=8)
 
     def build_controls(self, parent):
-        self.btn_skip = btn(parent, "⏭  التالي", self.skip, "primary", width=110, height=36, state="disabled")
-        self.btn_skip.pack(side="left", padx=3)
+        # زر «✎ التعديلات» يُنشأ في BaseTab بجانب زر الإيقاف (لكل الصفحات)
+        self.btn_all_start = btn(parent, "▶  بدء الكل", self.start_all, "green", width=112, height=36)
+        self.btn_all_start.pack(side="left", padx=3)
+        self.btn_all_stop = btn(parent, "■  إيقاف الكل", self.stop_all, "danger", width=112, height=36)
+        self.btn_all_stop.pack(side="left", padx=3)
+
+    def start_all(self):
+        """تشغيل كل قنوات قائمة التشغيل (القنوات التي لم تكن تعمل)."""
+        mgr = getattr(self, "manager", None)
+        if mgr is None:
+            return
+        for t in list(getattr(mgr, "items", []) or []):
+            if not getattr(t, "running", False):
+                try:
+                    t.start()
+                except Exception:  # noqa
+                    pass
+
+    def stop_all(self):
+        """إيقاف كل قنوات قائمة التشغيل العاملة."""
+        mgr = getattr(self, "manager", None)
+        if mgr is None:
+            return
+        for t in list(getattr(mgr, "items", []) or []):
+            if getattr(t, "running", False):
+                try:
+                    t.stop()
+                except Exception:  # noqa
+                    pass
+            try:
+                self._notify_channel_changed(t)
+            except Exception:  # noqa
+                pass
+
+    def start(self):
+        self._skip_dir = 1
+        super().start()
+
+    def destroy(self):
+        # إزالة متتبّعات متغيرات هذه القناة قبل الحذف
+        for var, cbname in list(getattr(self, "_row_traces", []) or []):
+            try:
+                var.trace_remove("write", cbname)
+            except Exception:  # noqa
+                pass
+        self._row_traces = []
+        super().destroy()
 
     def on_running_changed(self, running):
-        self.btn_skip.configure(state="normal" if running else "disabled")
+        self._notify_channel_changed(self)
 
-    def skip(self):
+    def on_now_changed(self, value):
+        self._notify_channel_changed(self)
+
+    def on_stat_changed(self, value):
+        # تغيّر البِتريت الفعلي للقناة: تحديث صفّها فقط
+        self._notify_channel_changed(self)
+
+    def skip_dir(self, d):
+        """ينتقل للفيديو التالي (d > 0) أو السابق (d < 0) أثناء التشغيل."""
+        if not self.running:
+            return
+        self._skip_dir = -1 if d < 0 else 1
         self.skip_event.set()
         self._term(self.proc)  # نوقف المرمّز فقط؛ عملية الإرسال تستمر
 
+    # ---- الشريط الجانبي: كل قنوات قائمة التشغيل مع أزرار التحكم
+    # ملاحظة: لا يوجد تحديث دوري لكل القنوات؛ عند تغيّر حالة/ملف/إعدادات قناة نحدّث صفّها هي فقط.
+
+    def _drag_start(self, e):
+        self._drag_x = e.x_root
+        self._drag_w = int(getattr(self, "_side_w", self.SIDEBAR_W))
+        self._drag_moved = False
+        try:
+            self._handle.configure(bg=ACCENT)
+        except Exception:  # noqa
+            pass
+
+    def _drag_move(self, e):
+        if getattr(self, "_drag_x", None) is None:
+            return
+        old = self._side_w
+        self._set_sidebar_width(self._drag_w + (e.x_root - self._drag_x))
+        if self._side_w != old:
+            self._drag_moved = True
+
+    def _drag_end(self, e):
+        self._drag_x = None
+        try:
+            self._handle.configure(bg=BORDER)
+        except Exception:  # noqa
+            pass
+        if getattr(self, "_drag_moved", False):
+            self._drag_moved = False
+            # إعادة قصّ أسماء الملفات الطويلة حسب العرض الجديد (مرة واحدة بعد انتهاء السحب)
+            try:
+                self.refresh_channels_panel()
+            except Exception:  # noqa
+                pass
+
+    def _set_sidebar_width(self, w):
+        """تغيير عرض الشريط الجانبي مع حدود آمنة (يُحفظ مع الإعدادات)."""
+        try:
+            avail = int(self._main_box.winfo_width())
+        except Exception:  # noqa
+            avail = 0
+        max_w = self.SIDEBAR_MAX
+        if avail > 80:
+            max_w = min(max_w, max(self.SIDEBAR_MIN, avail - 280))
+        try:
+            w = int(w)
+        except (TypeError, ValueError):
+            w = self.SIDEBAR_W
+        w = max(self.SIDEBAR_MIN, min(max_w, w))
+        self._side_w = w
+        try:
+            self._side.configure(width=w)
+        except Exception:  # noqa
+            pass
+
+    def _notify_channel_changed(self, tab):
+        """تحديث صفّ القناة tab فقط في الشريط الجانبي لكل تبويبات قائمة التشغيل الموجودة."""
+        app = getattr(self, "app", None)
+        if app is None:
+            return
+        for t in list(getattr(app, "tabs", []) or []):
+            fn = getattr(t, "update_channel_row", None)
+            if callable(fn):
+                try:
+                    fn(tab)
+                except Exception:  # noqa
+                    pass
+
+    def _ensure_row_traces(self, tab):
+        """تتبّع تغيّرات حقول القناة المعروضة في صفّها (المنفذ/FPS/معدل البت) مرة واحدة لكل قناة."""
+        if getattr(tab, "_row_traced", False):
+            return
+        tab._row_traced = True
+        tab._row_traces = []
+        sv = getattr(getattr(tab, "settings", None), "v", None)
+        if sv is None:
+            return
+        for name in ("port", "fps", "vb"):
+            var = getattr(sv, name, None)
+            if var is not None and hasattr(var, "trace_add"):
+                try:
+                    cbname = var.trace_add("write", lambda *a, t=tab: t._notify_channel_changed(t))
+                    tab._row_traces.append((var, cbname))
+                except Exception:  # noqa
+                    pass
+
+    def update_channel_row(self, tab):
+        """تحديث صفّ قناة واحدة فقط (إن كانت ضمن القنوات المعروضة في هذا الشريط)."""
+        mgr = getattr(self, "manager", None)
+        if mgr is None:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:  # noqa
+            return
+        items = list(getattr(mgr, "items", []) or [])
+        if tuple(id(t) for t in items) != self._panel_sig:
+            return  # البنية تغيّرت؛ سيُعاد البناء عند العرض
+        if tab not in items:
+            return
+        idx = items.index(tab)
+        rows = self._panel_rows
+        if idx < len(rows) and rows[idx] is not None:
+            try:
+                self._update_channel_row(idx, tab, rows[idx])
+            except Exception:  # noqa
+                pass
+
+    def refresh_channels_panel(self):
+        """تحديث كامل يدوي (زر ⟳) أو عند أول عرض: يبني الصفوف إن تغيّرت القنوات ثم يحدّثها كلها مرة."""
+        self._sync_channels_panel(force_update=True)
+
+    def sync_channels_panel(self):
+        """مزامنة هيكلية فقط (بدون تحديث كل الصفوف): تُستدعى عند تبديل القناة/التسمية."""
+        self._sync_channels_panel(force_update=False)
+
+    def _sync_channels_panel(self, force_update):
+        mgr = getattr(self, "manager", None)
+        if mgr is None:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:  # noqa
+            return
+        items = list(getattr(mgr, "items", []) or [])
+        sig = tuple(id(t) for t in items)
+        if sig != self._panel_sig:
+            self._panel_sig = sig
+            try:
+                for w in list(self.ch_panel.winfo_children()):
+                    w.destroy()
+            except Exception:  # noqa
+                pass
+            self._panel_rows = []
+            self.ch_count_var.set(f"قنوات قائمة التشغيل ({len(items)})")
+            for i, t in enumerate(items):
+                try:
+                    self._ensure_row_traces(t)
+                    row = self._make_channel_row(i, t)
+                    self._panel_rows.append(row)
+                    self._update_channel_row(i, t, row)
+                except Exception:  # noqa
+                    self._panel_rows.append(None)
+            if not items:
+                lbl(self.ch_panel, "لا توجد قنوات — أضف قناة من الأعلى", MUTED, 11).pack(padx=6, pady=12)
+            return
+        if not force_update:
+            return
+        for i, (t, row) in enumerate(zip(items, self._panel_rows)):
+            if row is None:
+                continue
+            try:
+                self._ensure_row_traces(t)
+                self._update_channel_row(i, t, row)
+            except Exception:  # noqa
+                pass
+
+    def _make_channel_row(self, idx, tab):
+        """صف قناة مضغوط جدا (~نصف الارتفاع السابق): الاسم والأزرار في سطر، واسم الملف والبِتريت/المنفذ في سطر."""
+        row = ctk.CTkFrame(self.ch_panel, fg_color=FIELD, corner_radius=5)
+        row.pack(fill="x", padx=2, pady=1)
+        head = ctk.CTkFrame(row, fg_color="transparent")
+        head.pack(fill="x", padx=5, pady=(0, 0))
+        name = ctk.CTkLabel(head, text="", text_color=TEXT, font=font(10, True), anchor="w",
+                            justify="left", cursor="hand2", height=17)
+        name.pack(side="left", padx=(0, 3))
+        name.bind("<Button-1>", lambda e, t=tab: self._select_channel(t))
+        b_next = btn(head, "⏭", lambda t=tab: self._channel_skip(t, 1), "neutral", width=26, height=19,
+                     state="disabled")
+        b_next.configure(font=font(9), corner_radius=4)
+        b_next.pack(side="right", padx=0)
+        b_prev = btn(head, "⏮", lambda t=tab: self._channel_skip(t, -1), "neutral", width=26, height=19,
+                     state="disabled")
+        b_prev.configure(font=font(9), corner_radius=4)
+        b_prev.pack(side="right", padx=0)
+        b_toggle = btn(head, "▶ تشغيل", lambda t=tab: self._toggle_channel(t), "green", width=70, height=19)
+        b_toggle.configure(font=font(9, True), corner_radius=4)
+        b_toggle.pack(side="right", padx=(3, 1))
+        tail = ctk.CTkFrame(row, fg_color="transparent")
+        tail.pack(fill="x", padx=6, pady=(0, 1))
+        info = ctk.CTkLabel(tail, text="", text_color=MUTED, font=font(9), anchor="e", justify="right", height=17)
+        info.pack(side="right", padx=(5, 0))
+        file_lbl = ctk.CTkLabel(tail, text="📄 —", text_color=MUTED, font=font(9), anchor="w", justify="left",
+                                height=17)
+        file_lbl.pack(side="left")
+        return {"name": name, "toggle": b_toggle, "prev": b_prev, "next": b_next,
+                "file": file_lbl, "info": info, "_sig": None}
+
+    def _update_channel_row(self, idx, tab, row):
+        running = bool(getattr(tab, "running", False))
+        name_text = f"{idx + 1}. {tab.ch_name}"
+        sv = tab.settings.v
+        try:
+            nfiles = int(tab.lb.size())
+        except Exception:  # noqa
+            nfiles = 0
+        port = sv.port.get().strip()
+        try:
+            stat_txt = tab.stat_var.get() or ""
+        except Exception:  # noqa
+            stat_txt = ""
+        actual = parse_bitrate_kbps(stat_txt)
+        if actual is not None:
+            bit_text = f"{actual:.0f}k"
+        else:
+            vb = sv.vb.get().strip() or "?"
+            bit_text = f"{vb}k (هدف)" if vb != "?" else "—"
+        info_text = f"Bitrate {bit_text}  •  {nfiles} ملف  •  منفذ {port}"
+        try:
+            now = str(tab.now_var.get() or "").strip()
+        except Exception:  # noqa
+            now = ""
+        if now and now != "—":
+            info_px = len(info_text) * 5.4 + 10
+            avail = (getattr(self, "_side_w", self.SIDEBAR_W) - 18) - info_px
+            limit = max(12, min(90, int(avail / 6.0)))
+            file_text = "📄 " + short_file(now, limit)
+            file_col = OK_COLOR if running else MUTED
+        else:
+            file_text = "📄 —"
+            file_col = MUTED
+        sig = (name_text, running, file_text, info_text)
+        if row.get("_sig") == sig:
+            return  # لا تغيير في هذه القناة
+        row["_sig"] = sig
+        row["name"].configure(text=name_text)
+        b = row["toggle"]
+        if running:
+            b.configure(text="■ إيقاف", fg_color=RED, hover_color=RED_H)
+        else:
+            b.configure(text="▶ تشغيل", fg_color=GREEN, hover_color=GREEN_H)
+        st = "normal" if running else "disabled"
+        row["prev"].configure(state=st)
+        row["next"].configure(state=st)
+        row["file"].configure(text=file_text, text_color=file_col)
+        row["info"].configure(text=info_text)
+
+    def _toggle_channel(self, tab):
+        """زر التشغيل/الإيقاف لقناة في الشريط الجانبي."""
+        try:
+            if getattr(tab, "running", False):
+                tab.stop()
+            else:
+                tab.start()
+        finally:
+            self._notify_channel_changed(tab)
+
+    def _channel_skip(self, tab, d):
+        """زر السابق/التالي لقناة في الشريط الجانبي."""
+        if getattr(tab, "running", False):
+            tab.skip_dir(d)
+
+    def _select_channel(self, tab):
+        """النقر على اسم القناة يحددها في مدير القنوات لتعديل ملفاتها وإعداداتها."""
+        mgr = getattr(self, "manager", None)
+        if mgr is not None and tab in mgr.items:
+            mgr.select(mgr.items.index(tab))
+
     def add_files(self):
         types = [("ملفات الفيديو", " ".join("*" + e for e in VIDEO_EXTS)), ("كل الملفات", "*.*")]
-        for f in filedialog.askopenfilenames(title="اختر ملفات الفيديو", filetypes=types):
+        picked = filedialog.askopenfilenames(title="اختر ملفات الفيديو", filetypes=types)
+        for f in picked:
             self.lb.insert("end", f)
+        if picked:
+            self._notify_channel_changed(self)
 
     def add_folder(self):
         d = filedialog.askdirectory(title="اختر مجلد الفيديوهات")
         if not d:
             return
+        added = False
         for name in sorted(os.listdir(d), key=str.lower):
             if name.lower().endswith(VIDEO_EXTS):
                 self.lb.insert("end", os.path.join(d, name))
+                added = True
+        if added:
+            self._notify_channel_changed(self)
 
     def remove_sel(self):
-        for i in reversed(self.lb.curselection()):
+        sel = list(self.lb.curselection())
+        if not sel:
+            return
+        for i in reversed(sel):
             self.lb.delete(i)
+        self._notify_channel_changed(self)
+
+    def clear_files(self):
+        if int(self.lb.size()) == 0:
+            return
+        self.lb.delete(0, "end")
+        self._notify_channel_changed(self)
 
     def move(self, d):
         sel = list(self.lb.curselection())
@@ -1548,6 +2414,7 @@ class PlaylistTab(BaseTab):
             self.lb.insert("end", it)
         for i in selset:
             self.lb.selection_set(i)
+        self._notify_channel_changed(self)
 
     def collect(self):
         cfg = super().collect()
@@ -1560,15 +2427,21 @@ class PlaylistTab(BaseTab):
         cfg.realtime = self.realtime.get()
         return cfg
 
-    # ---- حفظ/استرجاع قائمة الملفات
+    # ---- حفظ/استرجاع قائمة الملفات وعرض الشريط الجانبي وتعديلات الفيديو
     def extra_settings(self):
         try:
-            return {"files": [str(x) for x in self.lb.get(0, "end")]}
+            files = [str(x) for x in self.lb.get(0, "end")]
         except Exception:  # noqa
-            return {"files": []}
+            files = []
+        d = super().extra_settings()
+        d.update({"files": files,
+                  "sidebar_width": int(getattr(self, "_side_w", self.SIDEBAR_W))})
+        return d
 
     def apply_extra_settings(self, data):
-        files = (data or {}).get("files") or []
+        data = data or {}
+        super().apply_extra_settings(data)
+        files = data.get("files") or []
         try:
             self.lb.delete(0, "end")
             if isinstance(files, list):
@@ -1577,24 +2450,46 @@ class PlaylistTab(BaseTab):
                         self.lb.insert("end", f)
         except Exception:  # noqa
             pass
+        w = data.get("sidebar_width")
+        if isinstance(w, (int, float)) and not isinstance(w, bool):
+            try:
+                self._set_sidebar_width(w)
+            except Exception:  # noqa
+                pass
+        try:
+            self._notify_channel_changed(self)
+        except Exception:  # noqa
+            pass
 
     # ---- أمر ترميز ملف واحد (يُستخدم في الوضعين)
-    def encoder_cmd(self, cfg, f, offset, has_audio, target):
+    def encoder_cmd(self, cfg, f, offset, has_audio, target, now_name=None,
+                    next_name=None, duration=None):
         s = cfg.s
         vf = build_vf(s, with_fps=True)
+        if now_name is None:
+            now_name = os.path.basename(f)
+        graph, logo_path = self._build_overlay(vf, now_name, next_name, duration, logo_index=1)
         cmd = [cfg.ffmpeg, "-hide_banner"]
         if cfg.realtime:
             cmd += ["-re"]
         cmd += ["-i", f]
+        if logo_path:
+            # إدخال إضافي لصورة اللوجو (يُركَّب فوق الفيديو بـ overlay)
+            cmd += ["-i", logo_path]
         # ملف بلا صوت: نولّد صمتاً حتى تبقى بنية البث ثابتة بين الملفات
         fake_audio = (not s.noaudio) and (not has_audio)
         if fake_audio:
             cl = "mono" if s.ac == 1 else "stereo"
             cmd += ["-f", "lavfi", "-i", f"anullsrc=r={s.ar}:cl={cl}"]
-        cmd += ["-map", "0:v:0"]
+        if graph:
+            cmd += ["-filter_complex", graph, "-map", "[vout]"]
+        else:
+            cmd += ["-map", "0:v:0"]
         if not s.noaudio:
-            cmd += ["-map", "1:a:0" if fake_audio else "0:a:0"]
-        if vf:
+            # ترتيب الإدخالات: 0 = الفيديو، ثم اللوجو (إن وُجد)، ثم الصوت الصامت (إن وُجد)
+            audio_idx = (2 if logo_path else 1) if fake_audio else 0
+            cmd += ["-map", f"{audio_idx}:a:0"]
+        if (not graph) and vf:
             cmd += ["-vf", vf]
         cmd += s.vargs + s.aargs + cfg.extra
         if fake_audio:
@@ -1603,10 +2498,13 @@ class PlaylistTab(BaseTab):
         return cmd
 
     def run_job(self, cfg):
-        if cfg.continuous:
-            self.run_continuous(cfg)
-        else:
-            self.run_separate(cfg)
+        try:
+            if cfg.continuous:
+                self.run_continuous(cfg)
+            else:
+                self.run_separate(cfg)
+        finally:
+            self._cleanup_overlay_tmp()
 
     # ---- الوضع المتصل: عملية إرسال واحدة دائمة + مرمّز لكل ملف
     def start_relay(self, cfg):
@@ -1715,28 +2613,39 @@ class PlaylistTab(BaseTab):
                 if cfg.shuffle:
                     random.shuffle(order)
                 ok = 0
-                for f in order:
-                    if self.stop_event.is_set():
-                        break
+                idx = 0
+                n = len(order)
+                while idx < n and not self.stop_event.is_set():
+                    f = order[idx]
                     if not os.path.isfile(f):
                         self.q.put(("log", f"الملف غير موجود: {f}"))
+                        idx += 1
                         continue
                     dur, has_v, has_a = probe_info(cfg.ffmpeg, f)
                     if not has_v:
                         self.q.put(("log", f"الملف بلا فيديو، تم تخطيه: {os.path.basename(f)}"))
+                        idx += 1
                         continue
                     if relay.poll() is not None:
                         self.q.put(("log", "توقفت عملية الإرسال، جاري إعادة تشغيلها..."))
                         relay = self.start_relay(cfg)
                         if relay is None:
                             return
-                    cmd = self.encoder_cmd(cfg, f, offset, has_a, "pipe:1")
-                    self.q.put(("now", os.path.basename(f)))
+                    now_name = os.path.basename(f)
+                    next_name = next_playlist_name(order, idx, cfg.loop)
+                    cmd = self.encoder_cmd(cfg, f, offset, has_a, "pipe:1",
+                                           now_name, next_name, dur)
+                    self.q.put(("now", now_name))
                     t0 = time.time()
-                    rc, out_t = self.run_encoder(cmd, relay)
+                    try:
+                        rc, out_t = self.run_encoder(cmd, relay)
+                    finally:
+                        self._cleanup_overlay_tmp()
                     el = time.time() - t0
                     skipped = self.skip_event.is_set()
                     self.skip_event.clear()
+                    step = -1 if getattr(self, "_skip_dir", 1) < 0 else 1
+                    self._skip_dir = 1
                     if self.stop_event.is_set():
                         break
                     if skipped or rc == 0:
@@ -1744,6 +2653,11 @@ class PlaylistTab(BaseTab):
                         offset += out_t if out_t > 0 else (el if (skipped or not dur) else dur)
                     else:
                         self.q.put(("log", f"فشل تشغيل الملف (الكود {rc})"))
+                    # زر السابق يرجع للملف الذي قبله (مع الدوران)، والتالي/الطبيعي يتقدم
+                    if skipped and step < 0:
+                        idx = (idx - 1) % n
+                    else:
+                        idx += 1
                 if not cfg.loop or self.stop_event.is_set():
                     break
                 if ok == 0:
@@ -1761,23 +2675,34 @@ class PlaylistTab(BaseTab):
             if cfg.shuffle:
                 random.shuffle(order)
             ok = 0
-            for f in order:
-                if self.stop_event.is_set():
-                    break
+            idx = 0
+            n = len(order)
+            while idx < n and not self.stop_event.is_set():
+                f = order[idx]
                 if not os.path.isfile(f):
                     self.q.put(("log", f"الملف غير موجود: {f}"))
+                    idx += 1
                     continue
                 dur, has_v, has_a = probe_info(cfg.ffmpeg, f)
                 if not has_v:
                     self.q.put(("log", f"الملف بلا فيديو، تم تخطيه: {os.path.basename(f)}"))
+                    idx += 1
                     continue
-                cmd = self.encoder_cmd(cfg, f, offset, has_a, s.url)
-                self.q.put(("now", os.path.basename(f)))
+                now_name = os.path.basename(f)
+                next_name = next_playlist_name(order, idx, cfg.loop)
+                cmd = self.encoder_cmd(cfg, f, offset, has_a, s.url,
+                                       now_name, next_name, dur)
+                self.q.put(("now", now_name))
                 t0 = time.time()
-                rc = self.run_proc(cmd)
+                try:
+                    rc = self.run_proc(cmd)
+                finally:
+                    self._cleanup_overlay_tmp()
                 el = time.time() - t0
                 skipped = self.skip_event.is_set()
                 self.skip_event.clear()
+                step = -1 if getattr(self, "_skip_dir", 1) < 0 else 1
+                self._skip_dir = 1
                 if self.stop_event.is_set():
                     break
                 if skipped or rc == 0:
@@ -1785,11 +2710,441 @@ class PlaylistTab(BaseTab):
                     offset += el if (skipped or not dur) else dur
                 else:
                     self.q.put(("log", f"فشل تشغيل الملف (الكود {rc})"))
+                # زر السابق يرجع للملف الذي قبله (مع الدوران)، والتالي/الطبيعي يتقدم
+                if skipped and step < 0:
+                    idx = (idx - 1) % n
+                else:
+                    idx += 1
             if not cfg.loop or self.stop_event.is_set():
                 break
             if ok == 0:
                 self.q.put(("log", "لم ينجح تشغيل أي ملف، تم إيقاف التكرار."))
                 break
+
+class PlaylistEditsDialog(ctk.CTkToplevel):
+    """نافذة «✎ التعديلات» لأي قناة (شاشة/رابط/قائمة تشغيل/تشويش): ثلاث صفحات (اللوجو / بيانات العرض / إعلان)."""
+
+    def __init__(self, tab):
+        super().__init__(tab.winfo_toplevel())
+        self.withdraw()
+        self.tab = tab
+        self.cfg = tab.overlay_config()
+        self.title(f"✎ التعديلات — {tab.ch_name}")
+        self.configure(fg_color=BG)
+        try:
+            self.transient(tab.winfo_toplevel())
+        except Exception:  # noqa
+            pass
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = max(720, min(840, sw - 60))
+        h = max(540, min(600, sh - 90))
+        self.minsize(680, 520)
+
+        self._make_vars()
+
+        top = ctk.CTkFrame(self, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=10)
+        top.pack(fill="x", padx=10, pady=(10, 6))
+        lbl(top, f"تعديلات الفيديو للقناة: {tab.ch_name}", ACCENT, 14, True).pack(anchor="w", padx=12, pady=(8, 0))
+        lbl(top, "تُضاف التعديلات فوق الفيديو عند بدء البث (أو إعادة تشغيل القناة)، وتُحفظ مع إعدادات القناة.",
+            MUTED, 11).pack(anchor="w", padx=12, pady=(2, 8))
+
+        self.tv = ctk.CTkTabview(self, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=10,
+                                 segmented_button_fg_color=FIELD,
+                                 segmented_button_selected_color=ACCENT,
+                                 segmented_button_selected_hover_color=ACCENT_H,
+                                 segmented_button_unselected_color=CARD,
+                                 segmented_button_unselected_hover_color="#1c1c22",
+                                 text_color="#ffffff")
+        self.tv.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        try:
+            self.tv._segmented_button.configure(font=font(13, True))
+        except Exception:  # noqa
+            pass
+        self.page_logo = self.tv.add("اللوجو")
+        self.page_info = self.tv.add("بيانات العرض")
+        self.page_ad = self.tv.add("إعلان")
+        self._build_logo_page()
+        self._build_info_page()
+        self._build_ad_page()
+        self._refresh_logo_info()
+
+        bot = ctk.CTkFrame(self, fg_color="transparent")
+        bot.pack(fill="x", padx=12, pady=(0, 10))
+        btn(bot, "استرجاع الافتراضي", self._reset_defaults, "neutral", width=130).pack(side="left", padx=2)
+        btn(bot, "حفظ التعديلات", self._save, "green", width=130).pack(side="right", padx=2)
+        btn(bot, "إلغاء", self._cancel, "neutral", width=90).pack(side="right", padx=2)
+
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.bind("<Escape>", lambda e: self._cancel())
+        self.update_idletasks()
+        root = tab.winfo_toplevel()
+        try:
+            x = root.winfo_rootx() + max(0, (root.winfo_width() - w) // 2)
+            y = root.winfo_rooty() + max(0, (root.winfo_height() - h) // 3)
+        except Exception:  # noqa
+            x = y = 60
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.deiconify()
+        self.lift()
+        try:
+            self.focus_force()
+        except Exception:  # noqa
+            pass
+
+    # ---- المتغيّرات وقراءتها/كتابتها
+    @staticmethod
+    def _dir_label(code):
+        for key, label in OVERLAY_TICKER_DIRS:
+            if key == code:
+                return label
+        return OVERLAY_TICKER_DIRS[0][1]
+
+    @staticmethod
+    def _dir_code(label):
+        for key, lbl_ in OVERLAY_TICKER_DIRS:
+            if lbl_ == label:
+                return key
+        return "rtl"
+
+    def _make_vars(self):
+        d = default_overlay_config()
+        self.logo_on = tk.BooleanVar(value=bool(d["logo"]["enabled"]))
+        self.logo_path = tk.StringVar(value="")
+        self.logo_x = tk.StringVar(value="")
+        self.logo_y = tk.StringVar(value="")
+        self.logo_scale = tk.DoubleVar(value=100.0)
+        self.info_on = tk.BooleanVar(value=bool(d["info"]["enabled"]))
+        for pre in ("name", "next", "cd"):
+            setattr(self, f"{pre}_on", tk.BooleanVar(value=True))
+            setattr(self, f"{pre}_x", tk.StringVar(value="0"))
+            setattr(self, f"{pre}_y", tk.StringVar(value="0"))
+            setattr(self, f"{pre}_size", tk.StringVar(value="24"))
+            setattr(self, f"{pre}_color", tk.StringVar(value="#ffffff"))
+        self.tick_on = tk.BooleanVar(value=bool(d["ticker"]["enabled"]))
+        self.tick_text = tk.StringVar(value="")
+        self.tick_x = tk.StringVar(value="0")
+        self.tick_y = tk.StringVar(value="0")
+        self.tick_size = tk.StringVar(value="24")
+        self.tick_color = tk.StringVar(value="#ffffff")
+        self.tick_speed = tk.StringVar(value="120")
+        self.tick_dir = tk.StringVar(value=OVERLAY_TICKER_DIRS[0][1])
+        self._set_vars_from(self.cfg)
+
+    def _set_vars_from(self, c):
+        lg = c["logo"]
+        self.logo_on.set(bool(lg["enabled"]))
+        self.logo_path.set(str(lg["path"]))
+        self.logo_x.set(str(lg["x"]))
+        self.logo_y.set(str(lg["y"]))
+        self.logo_scale.set(float(lg["scale"]))
+        self.info_on.set(bool(c["info"]["enabled"]))
+        for key, pre in (("name", "name"), ("next", "next"), ("countdown", "cd")):
+            it = c["info"][key]
+            getattr(self, f"{pre}_on").set(bool(it["enabled"]))
+            getattr(self, f"{pre}_x").set(str(it["x"]))
+            getattr(self, f"{pre}_y").set(str(it["y"]))
+            getattr(self, f"{pre}_size").set(str(it["size"]))
+            getattr(self, f"{pre}_color").set(str(it["color"]))
+        t = c["ticker"]
+        self.tick_on.set(bool(t["enabled"]))
+        self.tick_text.set(str(t["text"]))
+        self.tick_x.set(str(t["x"]))
+        self.tick_y.set(str(t["y"]))
+        self.tick_size.set(str(t["size"]))
+        self.tick_color.set(str(t["color"]))
+        self.tick_speed.set(str(t["speed"]))
+        self.tick_dir.set(self._dir_label(t["direction"]))
+
+    def show_page(self, name):
+        """تبديل الصفحة برمجياً (نفس ما يحدث عند الضغط على زر الصفحة في الأعلى)."""
+        if name not in getattr(self.tv, "_tab_dict", {}):
+            return
+        try:
+            self.tv._current_name = name
+            self.tv._segmented_button.set(name)
+            self.tv._grid_forget_all_tabs(exclude_name=name)
+            self.tv._set_grid_current_tab()
+        except Exception:  # noqa
+            try:
+                self.tv.set(name)
+            except Exception:  # noqa
+                pass
+
+    # ---- صفحات النافذة
+    def _color_row(self, parent, var):
+        box = ctk.CTkFrame(parent, fg_color="transparent")
+        ent(box, var, 8).pack(side="left")
+        sw = ctk.CTkButton(box, text="", width=28, height=28, corner_radius=6, fg_color="#ffffff",
+                           hover_color=GRAY_H, border_width=1, border_color=BORDER,
+                           command=lambda v=var: self._pick_color(v))
+        sw.pack(side="left", padx=(4, 0))
+
+        def upd(*_a):
+            try:
+                col = normalize_overlay_color(var.get(), "")
+                if col:
+                    sw.configure(fg_color=col)
+            except Exception:  # noqa
+                pass
+        var.trace_add("write", upd)
+        upd()
+        return box
+
+    def _pick_color(self, var):
+        try:
+            from tkinter import colorchooser
+            cur = normalize_overlay_color(var.get(), "#ffffff")
+            res = colorchooser.askcolor(color=cur, parent=self, title="اختر لون الخط")
+            if res and res[1]:
+                var.set(str(res[1]).lower())
+        except Exception:  # noqa
+            pass
+
+    def _build_logo_page(self):
+        p = self.page_logo
+        chk(p, "تفعيل اللوجو على الفيديو", self.logo_on).pack(anchor="w", padx=14, pady=(12, 8))
+        r = ctk.CTkFrame(p, fg_color="transparent")
+        r.pack(fill="x", padx=14, pady=3)
+        lbl(r, "ملف اللوجو (PNG بخلفية شفافة أو JPG):", MUTED, 12).pack(side="left", padx=(0, 6))
+        ent(r, self.logo_path, 34).pack(side="left", fill="x", expand=True)
+        btn(r, "استعراض...", self._browse_logo, "primary", width=90).pack(side="left", padx=(6, 0))
+        self.logo_info_lbl = lbl(p, "", MUTED, 11)
+        self.logo_info_lbl.pack(anchor="w", padx=14, pady=(0, 6))
+        self.logo_path.trace_add("write", lambda *a: self._refresh_logo_info())
+
+        r2 = ctk.CTkFrame(p, fg_color="transparent")
+        r2.pack(fill="x", padx=14, pady=4)
+        lbl(r2, "الموضع X (بكسل):", MUTED, 12).pack(side="left")
+        ent(r2, self.logo_x, 6).pack(side="left", padx=(4, 14))
+        lbl(r2, "الموضع Y (بكسل):", MUTED, 12).pack(side="left")
+        ent(r2, self.logo_y, 6).pack(side="left", padx=(4, 14))
+        lbl(r2, "Scale الحجم %:", MUTED, 12).pack(side="left")
+        self.logo_scale_lbl = lbl(r2, f"{int(round(self.logo_scale.get()))}%", TEXT, 12, True, width=52)
+        self.logo_scale_lbl.pack(side="left", padx=(4, 0))
+        r3 = ctk.CTkFrame(p, fg_color="transparent")
+        r3.pack(fill="x", padx=14, pady=(2, 6))
+        self.logo_slider = ctk.CTkSlider(r3, from_=5, to=300, number_of_steps=295,
+                                         variable=self.logo_scale, command=self._on_logo_scale,
+                                         progress_color=ACCENT, button_color=ACCENT,
+                                         button_hover_color=ACCENT_H, fg_color=GRAY)
+        self.logo_slider.pack(side="left", fill="x", expand=True)
+        try:
+            self.logo_slider.set(float(self.logo_scale.get()))
+        except Exception:  # noqa
+            pass
+        self.logo_scale.trace_add("write", lambda *a: self._on_logo_scale(self.logo_scale.get()))
+        lbl(p, "اللوجو يظهر أعلى الفيديو طوال مدة التشغيل. الإحداثيات بالبكسل من الزاوية العليا اليسرى للفيديو الناتج.",
+            MUTED, 11).pack(anchor="w", padx=14, pady=(8, 0))
+        lbl(p, "مقاس الفيديو الافتراضي: العرض 1280 بكسل، الارتفاع 720 بكسل.",
+            MUTED, 11).pack(anchor="w", padx=14, pady=(2, 0))
+        lbl(p, "Scale 100% = الحجم الأصلي للصورة؛ 50% = نصفه، 200% = ضعفه.",
+            MUTED, 11).pack(anchor="w", padx=14, pady=(2, 4))
+
+    def _on_logo_scale(self, value):
+        try:
+            iv = int(round(float(value)))
+            self.logo_scale_lbl.configure(text=f"{iv}%")
+        except Exception:  # noqa
+            pass
+
+    def _refresh_logo_info(self):
+        try:
+            p = self.logo_path.get().strip()
+            if not p:
+                self.logo_info_lbl.configure(text="لم يتم اختيار صورة بعد.", text_color=MUTED)
+                return
+            if not os.path.isfile(p):
+                self.logo_info_lbl.configure(text="⚠ الملف غير موجود.", text_color=RED)
+                return
+            size = image_dimensions(p)
+            if size:
+                self.logo_info_lbl.configure(text=f"أبعاد الصورة: العرض {size[0]} بكسل، الارتفاع {size[1]} بكسل", text_color=MUTED)
+            else:
+                self.logo_info_lbl.configure(text="ملف صورة", text_color=MUTED)
+        except Exception:  # noqa
+            pass
+
+    def _browse_logo(self):
+        p = filedialog.askopenfilename(
+            parent=self, title="اختر صورة اللوجو",
+            filetypes=[("صور", "*.png *.jpg *.jpeg *.bmp *.gif *.webp"), ("كل الملفات", "*.*")])
+        if p:
+            self.logo_path.set(p)
+
+    def _build_info_page(self):
+        p = self.page_info
+        chk(p, "تفعيل بيانات العرض على الفيديو (اسم الفيديو الحالي/التالي والعدّ العكسي)", self.info_on).pack(
+            anchor="w", padx=14, pady=(10, 4))
+        groups = (
+            ("اسم الفيديو الحالي", "name"),
+            ("اسم الفيديو التالي", "next"),
+            ("العدّ العكسي حتى نهاية الفيديو (mm:ss)", "cd"),
+        )
+        for title, pre in groups:
+            box = ctk.CTkFrame(p, fg_color=FIELD, corner_radius=8)
+            box.pack(fill="x", padx=14, pady=4)
+            r1 = ctk.CTkFrame(box, fg_color="transparent")
+            r1.pack(fill="x", padx=10, pady=(6, 2))
+            chk(r1, title, getattr(self, f"{pre}_on")).pack(side="left")
+            r2 = ctk.CTkFrame(box, fg_color="transparent")
+            r2.pack(fill="x", padx=10, pady=(0, 6))
+            lbl(r2, "X (بكسل):", MUTED, 12).pack(side="left")
+            ent(r2, getattr(self, f"{pre}_x"), 5).pack(side="left", padx=(4, 10))
+            lbl(r2, "Y (بكسل):", MUTED, 12).pack(side="left")
+            ent(r2, getattr(self, f"{pre}_y"), 5).pack(side="left", padx=(4, 10))
+            lbl(r2, "حجم الخط (px):", MUTED, 12).pack(side="left")
+            ent(r2, getattr(self, f"{pre}_size"), 5).pack(side="left", padx=(4, 10))
+            lbl(r2, "لون الخط:", MUTED, 12).pack(side="left")
+            self._color_row(r2, getattr(self, f"{pre}_color")).pack(side="left", padx=(4, 0))
+        lbl(p, "اسم الفيديو الحالي = الملف أو المصدر الذي يُبث الآن (بدون امتداد الملف).",
+            MUTED, 11).pack(anchor="w", padx=14, pady=(8, 0))
+        lbl(p, "اسم الفيديو التالي = الملف التالي في قائمة التشغيل (أو — إن لم يوجد).",
+            MUTED, 11).pack(anchor="w", padx=14, pady=(2, 0))
+        lbl(p, "العدّ العكسي = الوقت المتبقي حتى نهاية الفيديو (دقائق:ثوانٍ).",
+            MUTED, 11).pack(anchor="w", padx=14, pady=(2, 0))
+        lbl(p, "يظهر العدّ العكسي في المصادر التي لها مدة معروفة فقط (ملفات الفيديو).",
+            MUTED, 11).pack(anchor="w", padx=14, pady=(2, 0))
+        lbl(p, "الإحداثيات بالبكسل من الزاوية العليا اليسرى للفيديو الناتج.",
+            MUTED, 11).pack(anchor="w", padx=14, pady=(2, 4))
+
+    def _build_ad_page(self):
+        p = self.page_ad
+        chk(p, "تفعيل السطر المتحرك (إعلان) على الفيديو", self.tick_on).pack(anchor="w", padx=14, pady=(12, 6))
+        r1 = ctk.CTkFrame(p, fg_color="transparent")
+        r1.pack(fill="x", padx=14, pady=3)
+        lbl(r1, "نص الإعلان:", MUTED, 12).pack(side="left", padx=(0, 6))
+        ent(r1, self.tick_text, 48).pack(side="left", fill="x", expand=True)
+        r2 = ctk.CTkFrame(p, fg_color="transparent")
+        r2.pack(fill="x", padx=14, pady=4)
+        lbl(r2, "X (بكسل):", MUTED, 12).pack(side="left")
+        ent(r2, self.tick_x, 5).pack(side="left", padx=(4, 12))
+        lbl(r2, "Y (بكسل):", MUTED, 12).pack(side="left")
+        ent(r2, self.tick_y, 5).pack(side="left", padx=(4, 12))
+        lbl(r2, "حجم الخط (px):", MUTED, 12).pack(side="left")
+        ent(r2, self.tick_size, 5).pack(side="left", padx=(4, 12))
+        lbl(r2, "لون الخط:", MUTED, 12).pack(side="left")
+        self._color_row(r2, self.tick_color).pack(side="left", padx=(4, 0))
+        r3 = ctk.CTkFrame(p, fg_color="transparent")
+        r3.pack(fill="x", padx=14, pady=4)
+        lbl(r3, "السرعة (بكسل/ثانية):", MUTED, 12).pack(side="left")
+        ent(r3, self.tick_speed, 5).pack(side="left", padx=(4, 14))
+        lbl(r3, "اتجاه الحركة:", MUTED, 12).pack(side="left")
+        self.tick_dir_cmb = cmb(r3, self.tick_dir, [lbl_ for _, lbl_ in OVERLAY_TICKER_DIRS],
+                                width=22, readonly=True)
+        self.tick_dir_cmb.pack(side="left", padx=(4, 0))
+        lbl(p, "سطر نصي يتحرك باستمرار على الفيديو ويعود للبدء تلقائياً بعد خروجه من الشاشة.",
+            MUTED, 11).pack(anchor="w", padx=14, pady=(8, 0))
+        lbl(p, "في الحركة الأفقية (يمين إلى يسار): يحدَّد المكان الرأسي بإحداثي Y.",
+            MUTED, 11).pack(anchor="w", padx=14, pady=(2, 0))
+        lbl(p, "في الحركة العمودية (أعلى إلى أسفل): يحدَّد المكان الأفقي بإحداثي X.",
+            MUTED, 11).pack(anchor="w", padx=14, pady=(2, 0))
+        lbl(p, "السرعة = عدد البكسلات التي يتحركها النص في الثانية.",
+            MUTED, 11).pack(anchor="w", padx=14, pady=(2, 4))
+
+    # ---- الحفظ / الإلغاء / الافتراضي
+    def _read_int(self, var, label, lo, hi):
+        raw = str(var.get()).strip()
+        try:
+            if raw == "":
+                raise ValueError
+            v = int(round(float(raw)))
+        except (TypeError, ValueError):
+            show_msg(self, "قيمة غير صحيحة", f"«{label}» يجب أن يكون رقماً صحيحاً.")
+            return None
+        if v < lo or v > hi:
+            show_msg(self, "قيمة خارج النطاق", f"«{label}» يجب أن يكون بين {lo} و {hi}.")
+            return None
+        return v
+
+    def _read_color(self, var, label):
+        s = str(var.get()).strip()
+        if not re.fullmatch(r"#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})", s):
+            show_msg(self, "لون غير صحيح",
+                     f"«{label}»: اكتب اللون بصيغة hex مثل #ffffff أو #ffcc00، أو اختره بزر اللون.")
+            return None
+        return normalize_overlay_color(s, "#ffffff")
+
+    def _reset_defaults(self):
+        self._set_vars_from(default_overlay_config())
+        self._refresh_logo_info()
+
+    def _cancel(self):
+        self.destroy()
+
+    def _save(self):
+        specs = (
+            ("logo_x", "الموضع X للوجو", -4000, 10000),
+            ("logo_y", "الموضع Y للوجو", -4000, 10000),
+            ("logo_scale", "Scale حجم اللوجو", 1, 500),
+            ("name_x", "اسم الفيديو الحالي — X", -4000, 10000),
+            ("name_y", "اسم الفيديو الحالي — Y", -4000, 10000),
+            ("name_size", "اسم الفيديو الحالي — حجم الخط", 4, 400),
+            ("next_x", "اسم الفيديو التالي — X", -4000, 10000),
+            ("next_y", "اسم الفيديو التالي — Y", -4000, 10000),
+            ("next_size", "اسم الفيديو التالي — حجم الخط", 4, 400),
+            ("cd_x", "العدّ العكسي — X", -4000, 10000),
+            ("cd_y", "العدّ العكسي — Y", -4000, 10000),
+            ("cd_size", "العدّ العكسي — حجم الخط", 4, 400),
+            ("tick_x", "الإعلان — X", -4000, 10000),
+            ("tick_y", "الإعلان — Y", -4000, 10000),
+            ("tick_size", "الإعلان — حجم الخط", 4, 400),
+            ("tick_speed", "سرعة الإعلان", 1, 3000),
+        )
+        vals = {}
+        for attr, label, lo, hi in specs:
+            v = self._read_int(getattr(self, attr), label, lo, hi)
+            if v is None:
+                return
+            vals[attr] = v
+        colors = {}
+        for attr, label in (("name_color", "اسم الفيديو الحالي"), ("next_color", "اسم الفيديو التالي"),
+                            ("cd_color", "العدّ العكسي"), ("tick_color", "الإعلان")):
+            c = self._read_color(getattr(self, attr), label)
+            if c is None:
+                return
+            colors[attr] = c
+        lp = self.logo_path.get().strip()
+        if self.logo_on.get():
+            if not lp:
+                show_msg(self, "اللوجو", "اختر ملف صورة للوجو أولاً أو ألغِ تفعيل اللوجو.")
+                return
+            if not os.path.isfile(lp):
+                show_msg(self, "اللوجو", "ملف صورة اللوجو غير موجود. اختر صورة أخرى أو ألغِ تفعيل اللوجو.")
+                return
+        cfg = {
+            "logo": {"enabled": bool(self.logo_on.get()), "path": lp,
+                     "x": vals["logo_x"], "y": vals["logo_y"], "scale": vals["logo_scale"]},
+            "info": {
+                "enabled": bool(self.info_on.get()),
+                "name": {"enabled": bool(self.name_on.get()), "x": vals["name_x"], "y": vals["name_y"],
+                         "size": vals["name_size"], "color": colors["name_color"]},
+                "next": {"enabled": bool(self.next_on.get()), "x": vals["next_x"], "y": vals["next_y"],
+                         "size": vals["next_size"], "color": colors["next_color"]},
+                "countdown": {"enabled": bool(self.cd_on.get()), "x": vals["cd_x"], "y": vals["cd_y"],
+                              "size": vals["cd_size"], "color": colors["cd_color"]},
+            },
+            "ticker": {"enabled": bool(self.tick_on.get()), "text": self.tick_text.get().strip(),
+                       "x": vals["tick_x"], "y": vals["tick_y"], "size": vals["tick_size"],
+                       "color": colors["tick_color"], "speed": vals["tick_speed"],
+                       "direction": self._dir_code(self.tick_dir.get())},
+        }
+        self.tab.set_overlay_config(cfg)
+        app = getattr(self.tab, "app", None)
+        if app is not None and hasattr(app, "_note"):
+            try:
+                app._note("✓ حُفظت تعديلات الفيديو — تُطبَّق عند بدء/إعادة تشغيل القناة")
+            except Exception:  # noqa
+                pass
+        self.destroy()
+
+    def destroy(self):
+        try:
+            if getattr(self.tab, "_edits_dlg", None) is self:
+                self.tab._edits_dlg = None
+        except Exception:  # noqa
+            pass
+        super().destroy()
+
 
 # ----------------------------------------------------------------------------
 # نافذة تحديد مناطق تجاهل OCR: إطار من الفيديو + مربعات قابلة للتحريك وتغيير الحجم
@@ -2396,11 +3751,14 @@ class CensorTab(BaseTab):
                 except Exception:  # noqa
                     continue
             return out
-        return {"ignore_regions": rects(self.ignore_regions),
-                "blur_regions": rects(getattr(self, "blur_regions", []))}
+        d = super().extra_settings()
+        d.update({"ignore_regions": rects(self.ignore_regions),
+                  "blur_regions": rects(getattr(self, "blur_regions", []))})
+        return d
 
     def apply_extra_settings(self, data):
         data = data or {}
+        super().apply_extra_settings(data)
 
         def clean(key):
             out = []
@@ -3452,7 +4810,8 @@ class CensorTab(BaseTab):
             return 0.0
         return self._delay_of(cfg) + float(getattr(cfg, "av_trim_ms", 0.0) or 0.0) / 1000.0
 
-    def _ffmpeg_cmd(self, cfg, w, h, fps, has_audio, split=None):
+    def _ffmpeg_cmd(self, cfg, w, h, fps, has_audio, split=None,
+                    ov_now=None, ov_next=None, ov_dur=None):
         s = cfg.s
         cmd = [cfg.ffmpeg, "-hide_banner"]
         # طابور أكبر للأنبوب: الافتراضي (8 رسائل) يمتلئ عند أي تأخّر بسيط فيتقطّع الصوت
@@ -3487,9 +4846,18 @@ class CensorTab(BaseTab):
                     cmd += ia + ["-f", "pulse"] + tq4096 + wc_a + ["-i", cfg.adev]
                     audio_map = ["-map", "1:a:0?"]
                     audio_on = True
-        cmd += ["-map", "0:v:0"] + audio_map
         vf = build_vf(s, with_fps=True)
-        if vf:
+        # تعديلات الفيديو (لوجو/بيانات العرض/إعلان): اللوجو إدخال إضافي بعد مدخل الصوت إن وُجد
+        graph, logo_path = self._build_overlay(vf, ov_now, ov_next, ov_dur,
+                                               logo_index=(2 if audio_on else 1))
+        if logo_path:
+            cmd += ["-i", logo_path]
+        if graph:
+            cmd += ["-filter_complex", graph, "-map", "[vout]"]
+        else:
+            cmd += ["-map", "0:v:0"]
+        cmd += audio_map
+        if (not graph) and vf:
             cmd += ["-vf", vf]
         if split:
             # cfr مع الطوابع المطلقة يُسقط كل الإطارات (تم اختباره) ← نستبدله بـ passthrough
@@ -3691,9 +5059,13 @@ class CensorTab(BaseTab):
             ow -= ow % 2  # yuv420p يحتاج أبعاداً زوجية
             oh -= oh % 2
             has_audio = False
+            ov_now = f"جهاز التقاط #{cfg.device}"
+            ov_dur = None
             if cfg.mode == self.MODE_FILE:
                 dur, has_v, has_a = probe_info(cfg.ffmpeg, cfg.file)
                 has_audio = bool(has_a)
+                ov_now = os.path.basename(cfg.file)
+                ov_dur = dur if dur and dur > 0 else None
                 send_info = (f"، إرسال {ow}x{oh} @ {pipe_fps:g} fps"
                              if ((ow, oh) != (w, h) or src_step > 1.0) else "")
                 self.q.put(("log", f"ملف التجربة: {os.path.basename(cfg.file)}  ({w}x{h} @ {fps:g} fps{send_info})  "
@@ -3725,7 +5097,8 @@ class CensorTab(BaseTab):
                     self.q.put(("log", "الصوت المنفصل خاص بالالتقاط المباشر؛ في وضع الملف يقرأ ffmpeg الصوت من الملف مباشرة"))
                 else:
                     self.q.put(("log", "الصوت المنفصل متاح فقط مع جهاز التقاط وجهاز صوت محدد"))
-            cmd = self._ffmpeg_cmd(cfg, ow, oh, pipe_fps, has_audio, split)
+            cmd = self._ffmpeg_cmd(cfg, ow, oh, pipe_fps, has_audio, split,
+                                   ov_now, None, ov_dur)
             self.q.put(("log", "$ " + fmt_cmd(cmd)))
             try:
                 p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -4050,6 +5423,7 @@ class CensorTab(BaseTab):
             return -1 if aux_dead else rc
         finally:
             self._stop_extras()
+            self._cleanup_overlay_tmp()
             grab_stop.set()
             if grabber is not None:
                 grabber.join(timeout=1.5)
@@ -4286,6 +5660,12 @@ class ChannelManager(ctk.CTkFrame):
         if new and new.strip():
             tab.ch_name = new.strip()
             self.refresh()
+            fn = getattr(tab, "_notify_channel_changed", None)
+            if callable(fn):
+                try:
+                    fn(tab)
+                except Exception:  # noqa
+                    pass
 
     def refresh(self):
         self.names = [f"{i + 1}. {'● ' if t.running else ''}{t.ch_name}" for i, t in enumerate(self.items)]
@@ -4294,6 +5674,13 @@ class ChannelManager(ctk.CTkFrame):
             self.combo.set(self.names[self.items.index(self.current)])
         else:
             self.combo.set("")
+        # صفحة قائمة التشغيل: مزامنة هيكلية فقط عند تبديل القناة/التسمية (بدون تحديث كل الصفوف)
+        fn = getattr(self.current, "sync_channels_panel", None) if self.current is not None else None
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa
+                pass
 
 
 # ----------------------------------------------------------------------------
@@ -4617,7 +6004,7 @@ class App(ctk.CTk):
 
         # حجم/موضع النافذة (نتجاهل القيم الشاذة كحجم نافذة مصغّرة/غير معروضة)
         geo = str(data.get("geometry") or "")
-        m = re.match(r"^(\d+)x(\d+)([+-]\d+[+-]\d+)?$", geo)
+        m = re.match(r"^(\d+)x(\d+)([+-]-?\d+[+-]-?\d+)?$", geo)
         if m and 600 <= int(m.group(1)) <= 12000 and 400 <= int(m.group(2)) <= 12000:
             try:
                 self.geometry(geo)
