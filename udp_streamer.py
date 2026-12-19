@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-برنامج بث الفيديو عبر UDP (ffmpeg + yt-dlp) - واجهة CustomTkinter (سوداء)
+برنامج بث الفيديو عبر UDP (ffmpeg + yt-dlp) - واجهة tkinter عادية سريعة (سوداء)
 
 أربع صفحات، وفي كل صفحة يمكنك إضافة أي عدد من القنوات/الروابط/القوائم من القائمة المنسدلة:
   1) بث الشاشة (gdigrab على ويندوز / x11grab على لينكس)
@@ -9,7 +9,7 @@
   3) قائمة تشغيل متتابعة من ملفات الفيديو
   4) تشويش قناة: قراءة كرت التقاط HDMI-USB أو ملف فيديو عبر OpenCV + EasyOCR لتمويه النصوص المحددة
 
-المتطلبات: Python 3.8+  و  pip install customtkinter  و ffmpeg و yt-dlp
+المتطلبات: Python 3.8+  و ffmpeg و yt-dlp   (لا يحتاج أي مكتبة واجهة إضافية - tkinter مدمجة مع بايثون)
 وصفحة التشويش تحتاج أيضاً:  pip install opencv-python easyocr
 التشغيل:   python udp_streamer.py
 المشاهدة:  VLC -> Open Network Stream ->  udp://@224.2.2.2:1025
@@ -35,11 +35,7 @@ from types import SimpleNamespace
 import tkinter as tk
 from tkinter import filedialog
 
-try:
-    import customtkinter as ctk
-except ImportError:
-    sys.exit("This program needs customtkinter.  Install it with:  pip install customtkinter\n"
-             "البرنامج يحتاج مكتبة customtkinter. ثبّتها بالأمر:  pip install customtkinter")
+import tkinter.font as tkfont
 
 IS_WIN = os.name == "nt"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
@@ -80,6 +76,981 @@ RED_H = "#b91c1c"
 GRAY = "#26262c"
 GRAY_H = "#34343c"
 OK_COLOR = "#22c55e"
+
+
+# ----------------------------------------------------------------------------
+# ودجتات tkinter العادية (سريعة) بنفس الشكل الداكن السابق
+#   بديل خفيف لودجتات CustomTkinter: كل ودجت هنا عنصر tk أصلي واحد (أو اثنان)
+#   بدل الـ Canvas والرسم المعقّد، فيصبح بناء الصفحات وتغيير الحجم والتمرير أسرع بكثير.
+# ----------------------------------------------------------------------------
+SCALE = 1.0          # معامل تكبير الشاشة (DPI) - ويندوز فقط
+_DPI_AWARE = False
+_PIX = None          # صورة 1x1 شفافة تجعل width/height بالبكسل في Label
+
+
+def sc(n):
+    """تحويل بكسلات التصميم إلى بكسلات الشاشة الفعلية."""
+    return int(round(n * SCALE))
+
+
+def enable_dpi_awareness():
+    """يجعل البرنامج واضحاً (غير مموّه) على شاشات ويندوز عالية الدقة. يُستدعى قبل إنشاء النافذة."""
+    global _DPI_AWARE
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:  # noqa
+            ctypes.windll.user32.SetProcessDPIAware()
+        _DPI_AWARE = True
+    except Exception:  # noqa
+        _DPI_AWARE = False
+
+
+def _init_scale(root):
+    global SCALE
+    SCALE = 1.0
+    if IS_WIN and _DPI_AWARE:
+        try:
+            SCALE = max(0.75, min(4.0, float(root.winfo_fpixels("1i")) / 96.0))
+        except Exception:  # noqa
+            SCALE = 1.0
+
+
+def _dark_titlebar(win):
+    """شريط عنوان داكن في ويندوز 10/11 (كما كان في CustomTkinter)."""
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1)
+        for attr in (20, 19):
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+        # إعادة رسم إطار النافذة ليظهر الشريط الداكن فوراً (SWP_FRAMECHANGED)
+        ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+    except Exception:  # noqa
+        pass
+
+
+def _fnt(size, bold=False):
+    """يستدعي font() العامة (لأن بعض الودجتات لديها وسيط باسم font يحجبها)."""
+    return font(size, bold)
+
+
+def _pix():
+    global _PIX
+    if _PIX is None:
+        _PIX = tk.PhotoImage(width=1, height=1)
+    return _PIX
+
+
+def _pbg(w):
+    """لون خلفية الأب (لجعل الودجت «شفافاً»)."""
+    c = getattr(w, "_bgc", None)
+    if c:
+        return c
+    try:
+        return w.cget("bg")
+    except Exception:  # noqa
+        return BG
+
+
+def _col(c, parent):
+    return _pbg(parent) if c in (None, "", "transparent") else c
+
+
+def _ls(f):
+    """ارتفاع السطر بالبكسل لخط معيّن."""
+    try:
+        return int(f.metrics("linespace"))
+    except Exception:  # noqa
+        return 16
+
+
+def _merge(cnf, kw):
+    if cnf:
+        d = dict(cnf)
+        d.update(kw)
+        return d
+    return kw
+
+
+class PFrame(tk.Frame):
+    """إطار (بديل CTkFrame): لون خلفية + إطار بسيط اختياري. fg_color='transparent' = لون الأب."""
+
+    def __init__(self, master=None, fg_color=None, border_color=None, border_width=0, corner_radius=0,
+                 width=None, height=None, **kw):
+        bg = _col(fg_color, master)
+        bw = int(border_width or 0)
+        opts = dict(bg=bg, bd=0, highlightthickness=bw)
+        if bw:
+            bc = border_color or BORDER
+            opts.update(highlightbackground=bc, highlightcolor=bc)
+        if width:
+            opts["width"] = sc(width)
+        if height:
+            opts["height"] = sc(height)
+        opts.update(kw)
+        super().__init__(master, **opts)
+        self._bgc = bg
+
+    def configure(self, cnf=None, **kw):
+        kw = _merge(cnf, kw)
+        if not kw:
+            return super().configure()
+        if "fg_color" in kw:
+            c = _col(kw.pop("fg_color"), self.master)
+            kw["bg"] = c
+            self._bgc = c
+        kw.pop("corner_radius", None)
+        if "border_color" in kw:
+            c = kw.pop("border_color")
+            kw["highlightbackground"] = c
+            kw["highlightcolor"] = c
+        if "border_width" in kw:
+            kw["highlightthickness"] = int(kw.pop("border_width") or 0)
+        for k in ("width", "height"):
+            if kw.get(k) is not None:
+                kw[k] = sc(kw[k])
+        return super().configure(**kw)
+
+    config = configure
+
+
+class PLabel(tk.Label):
+    """نص (بديل CTkLabel). الخلفية شفافة = لون الأب. الارتفاع الافتراضي 28 كما في الواجهة السابقة."""
+
+    def __init__(self, master, text="", text_color=TEXT, font=None, width=None, height=None, anchor="center",
+                 fg_color=None, corner_radius=0, wraplength=0, justify="center", padx=0, pady=None, **kw):
+        f = font or _default_font()
+        bg = _col(fg_color, master)
+        ls = _ls(f)
+        if pady is None:
+            pady = 0 if wraplength else max(0, (sc(height or 28) - ls) // 2)
+        opts = dict(text=text, fg=text_color, bg=bg, font=f, anchor=anchor, justify=justify,
+                    bd=0, highlightthickness=0, padx=padx, pady=pady)
+        if wraplength:
+            opts["wraplength"] = sc(wraplength)
+        if width:
+            opts.update(image=_pix(), compound="center", width=sc(width), height=ls + 2 * pady)
+        opts.update(kw)
+        super().__init__(master, **opts)
+        self._bgc = bg
+
+    def configure(self, cnf=None, **kw):
+        kw = _merge(cnf, kw)
+        if not kw:
+            return super().configure()
+        if "text_color" in kw:
+            kw["fg"] = kw.pop("text_color")
+        if "fg_color" in kw:
+            c = _col(kw.pop("fg_color"), self.master)
+            kw["bg"] = c
+            self._bgc = c
+        if kw.get("wraplength"):
+            kw["wraplength"] = sc(kw["wraplength"])
+        for k in ("corner_radius", "width", "height"):
+            kw.pop(k, None)
+        return super().configure(**kw)
+
+    config = configure
+
+
+class PButton(tk.Label):
+    """زر مسطّح (بديل CTkButton) مع لون التمرير والتعطيل. يُبنى من Label واحد."""
+
+    def __init__(self, master, text="", command=None, width=140, height=28, corner_radius=8,
+                 fg_color=ACCENT, hover_color=ACCENT_H, text_color="#ffffff", text_color_disabled="#777777",
+                 font=None, state="normal", border_width=0, border_color=BORDER, **kw):
+        f = font or _default_font()
+        self._fg, self._hv, self._tc, self._tcd = fg_color, hover_color, text_color, text_color_disabled
+        self._cmd = command
+        self._state = state
+        self._over = False
+        self._down = False
+        bw = int(border_width or 0)
+        dis = state == "disabled"
+        opts = dict(text=text, font=f, image=_pix(), compound="center", width=sc(width), height=sc(height),
+                    bd=0, padx=0, pady=0, highlightthickness=bw, bg=fg_color,
+                    fg=text_color_disabled if dis else text_color, cursor="arrow" if dis else "hand2")
+        if bw:
+            opts.update(highlightbackground=border_color, highlightcolor=border_color)
+        opts.update(kw)
+        super().__init__(master, **opts)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def _paint(self, extra=None):
+        dis = self._state == "disabled"
+        d = dict(extra or {})
+        d["bg"] = self._hv if (self._over and not dis) else self._fg
+        d["fg"] = self._tcd if dis else self._tc
+        d["cursor"] = "arrow" if dis else "hand2"
+        tk.Label.configure(self, **d)
+
+    def _on_enter(self, _e):
+        self._over = True
+        if self._state != "disabled":
+            self._paint()
+
+    def _on_leave(self, _e):
+        self._over = False
+        self._down = False
+        self._paint()
+
+    def _on_press(self, _e):
+        if self._state != "disabled":
+            self._down = True
+
+    def _on_release(self, e):
+        was = self._down
+        self._down = False
+        if was and self._state != "disabled" and 0 <= e.x < self.winfo_width() and 0 <= e.y < self.winfo_height():
+            self.invoke()
+
+    def invoke(self):
+        if self._cmd is not None and self._state != "disabled":
+            return self._cmd()
+
+    def configure(self, cnf=None, **kw):
+        kw = _merge(cnf, kw)
+        if not kw:
+            return super().configure()
+        out = {}
+        for k, v in kw.items():
+            if k == "fg_color":
+                self._fg = v
+            elif k == "hover_color":
+                self._hv = v
+            elif k == "text_color":
+                self._tc = v
+            elif k == "text_color_disabled":
+                self._tcd = v
+            elif k == "command":
+                self._cmd = v
+            elif k == "state":
+                self._state = v
+            elif k in ("width", "height"):
+                out[k] = sc(v)
+            elif k in ("corner_radius", "border_width", "border_color"):
+                pass
+            else:
+                out[k] = v
+        self._paint(out)
+
+    config = configure
+
+    def cget(self, key):
+        if key == "state":
+            return self._state
+        if key == "fg_color":
+            return self._fg
+        if key == "text":
+            return tk.Label.cget(self, "text")
+        return super().cget(key)
+
+
+class PEntry(tk.Entry):
+    """حقل إدخال (بديل CTkEntry)."""
+
+    def __init__(self, master, textvariable=None, width=140, height=30, corner_radius=8, border_width=1,
+                 fg_color=FIELD, border_color=BORDER, text_color=TEXT, font=None, state="normal",
+                 placeholder_text=None, **kw):
+        f = font or _default_font()
+        ht = int(border_width or 0)
+        pad = max(0, (sc(height) - _ls(f) - 2 * ht - 2) // 2)
+        chars = max(1, int(sc(width) / max(1, f.measure("0"))))
+        opts = dict(textvariable=textvariable, width=chars, font=f, bg=fg_color, fg=text_color,
+                    insertbackground=text_color, relief="flat", bd=pad, highlightthickness=ht,
+                    highlightbackground=border_color, highlightcolor=border_color,
+                    disabledbackground=fg_color, disabledforeground=text_color, readonlybackground=fg_color,
+                    selectbackground=ACCENT, selectforeground="#ffffff", state=state)
+        opts.update(kw)
+        super().__init__(master, **opts)
+
+    def configure(self, cnf=None, **kw):
+        kw = _merge(cnf, kw)
+        if not kw:
+            return super().configure()
+        if "fg_color" in kw:
+            c = kw.pop("fg_color")
+            kw.update(bg=c, disabledbackground=c, readonlybackground=c)
+        if "text_color" in kw:
+            c = kw.pop("text_color")
+            kw.update(fg=c, insertbackground=c)
+        if "border_color" in kw:
+            c = kw.pop("border_color")
+            kw.update(highlightbackground=c, highlightcolor=c)
+        if kw.get("width") is not None:
+            kw["width"] = max(1, int(sc(kw["width"]) / max(1, _default_font().measure("0"))))
+        for k in ("corner_radius", "border_width", "placeholder_text", "height"):
+            kw.pop(k, None)
+        return super().configure(**kw)
+
+    config = configure
+
+
+class PCombo(tk.Frame):
+    """قائمة منسدلة (بديل CTkComboBox): حقل + سهم، والقائمة tk.Menu أصلية."""
+
+    def __init__(self, master, variable=None, values=(), width=140, height=30, corner_radius=8, border_width=1,
+                 fg_color=FIELD, border_color=BORDER, button_color=BORDER, button_hover_color=ACCENT,
+                 dropdown_fg_color="#121216", dropdown_hover_color=ACCENT, dropdown_text_color=TEXT,
+                 text_color=TEXT, font=None, dropdown_font=None, state="normal", command=None, **kw):
+        f = font or _default_font()
+        ht = int(border_width or 0)
+        super().__init__(master, bg=fg_color, bd=0, highlightthickness=ht, highlightbackground=border_color,
+                         highlightcolor=border_color, width=sc(width), height=sc(height))
+        self.pack_propagate(False)
+        self.grid_propagate(False)
+        self._bgc = fg_color
+        self._var = variable if variable is not None else tk.StringVar()
+        self._values = [str(v) for v in values]
+        self._cmd = command
+        self._state = state
+        self._menu = None
+        self._btn_col, self._btn_hov = button_color, button_hover_color
+        self._dd = (dropdown_fg_color, dropdown_text_color, dropdown_hover_color, dropdown_font or f)
+        self._arrow = tk.Label(self, text="▾", image=_pix(), compound="center", width=sc(24), height=1,
+                               bg=button_color, fg=text_color, font=f, bd=0, highlightthickness=0,
+                               padx=0, pady=0, cursor="hand2")
+        self._arrow.pack(side="right", fill="y")
+        self._arrow.bind("<Enter>", lambda e: self._arrow.configure(bg=self._btn_hov))
+        self._arrow.bind("<Leave>", lambda e: self._arrow.configure(bg=self._btn_col))
+        self._arrow.bind("<Button-1>", self._open)
+        self._entry = None
+        if state == "readonly":
+            self._field = tk.Label(self, textvariable=self._var, anchor="w", bg=fg_color, fg=text_color,
+                                   font=f, bd=0, highlightthickness=0, padx=sc(10), pady=0, cursor="hand2")
+            self._field.pack(side="left", fill="both", expand=True)
+            self._field.bind("<Button-1>", self._open)
+        else:
+            self._field = self._entry = tk.Entry(
+                self, textvariable=self._var, bg=fg_color, fg=text_color, insertbackground=text_color,
+                relief="flat", bd=0, highlightthickness=0, font=f, disabledbackground=fg_color,
+                disabledforeground="#6b6b75", selectbackground=ACCENT, selectforeground="#ffffff",
+                state="disabled" if state == "disabled" else "normal")
+            self._field.pack(side="left", fill="both", expand=True, padx=(sc(10), 0))
+
+    def _open(self, _e=None):
+        if self._state == "disabled" or not self._values:
+            return
+        if self._menu is not None:
+            try:
+                self._menu.destroy()
+            except Exception:  # noqa
+                pass
+        bg, fg, hov, f = self._dd
+        m = tk.Menu(self, tearoff=0, bg=bg, fg=fg, activebackground=hov, activeforeground="#ffffff",
+                    bd=0, relief="flat", activeborderwidth=0, font=f)
+        for v in self._values:
+            m.add_command(label=v, command=lambda v=v: self._pick(v))
+        self._menu = m
+        try:
+            m.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self.winfo_height())
+        finally:
+            m.grab_release()
+
+    def _pick(self, v):
+        self._var.set(v)
+        if self._cmd:
+            self._cmd(v)
+
+    def set(self, value):
+        self._var.set(value)
+
+    def get(self):
+        return self._var.get()
+
+    def configure(self, cnf=None, **kw):
+        kw = _merge(cnf, kw)
+        if not kw:
+            return super().configure()
+        if "values" in kw:
+            self._values = [str(v) for v in kw.pop("values")]
+        if "command" in kw:
+            self._cmd = kw.pop("command")
+        if "state" in kw:
+            self._state = kw.pop("state")
+            if self._entry is not None:
+                self._entry.configure(state="disabled" if self._state == "disabled" else "normal")
+        for k in list(kw):
+            if k in ("variable", "font", "text_color", "fg_color", "dropdown_fg_color", "dropdown_text_color",
+                     "dropdown_hover_color", "button_color", "button_hover_color", "corner_radius",
+                     "border_width", "border_color", "dropdown_font", "width", "height"):
+                kw.pop(k)
+        if kw:
+            super().configure(**kw)
+
+    config = configure
+
+    def cget(self, key):
+        if key == "values":
+            return list(self._values)
+        if key == "state":
+            return self._state
+        return super().cget(key)
+
+
+class PCheck(tk.Frame):
+    """مربع اختيار (بديل CTkCheckBox) مرتبط بمتغيّر BooleanVar."""
+
+    def __init__(self, master, text="", variable=None, onvalue=True, offvalue=False, command=None,
+                 checkbox_width=20, checkbox_height=20, corner_radius=5, border_width=2,
+                 fg_color=ACCENT, hover_color=ACCENT_H, border_color="#4a4a55", text_color=TEXT,
+                 font=None, **kw):
+        bg = _pbg(master)
+        super().__init__(master, bg=bg, bd=0, highlightthickness=0)
+        self._bgc = bg
+        f = font or _default_font()
+        self._var = variable if variable is not None else tk.BooleanVar(value=bool(offvalue))
+        self._on, self._off = onvalue, offvalue
+        self._cmd = command
+        self._fg, self._hv, self._bc = fg_color, hover_color, border_color
+        self._over = False
+        bw = int(border_width or 0)
+        self._box = tk.Label(self, text="", image=_pix(), compound="center", width=sc(checkbox_width) - 2 * bw,
+                             height=sc(checkbox_height) - 2 * bw, bd=0, padx=0, pady=0, highlightthickness=bw,
+                             fg="#ffffff", font=_fnt(12, True), cursor="hand2")
+        self._box.pack(side="left", padx=(0, sc(8)), pady=sc(2))
+        self._txt = tk.Label(self, text=text, bg=bg, fg=text_color, font=f, bd=0, highlightthickness=0,
+                             padx=0, pady=0, anchor="w", cursor="hand2")
+        self._txt.pack(side="left")
+        for w in (self, self._box, self._txt):
+            w.bind("<Button-1>", self._toggle)
+            w.bind("<Enter>", self._enter)
+            w.bind("<Leave>", self._leave)
+        self._tid = self._var.trace_add("write", self._refresh)
+        self.bind("<Destroy>", self._on_destroy)
+        self._refresh()
+
+    def _on_destroy(self, e):
+        if e.widget is self:
+            try:
+                self._var.trace_remove("write", self._tid)
+            except Exception:  # noqa
+                pass
+
+    def _checked(self):
+        try:
+            return self._var.get() == self._on
+        except Exception:  # noqa
+            return False
+
+    def _refresh(self, *_):
+        try:
+            if self._checked():
+                c = self._hv if self._over else self._fg
+                self._box.configure(text="✓", bg=c, highlightbackground=c, highlightcolor=c)
+            else:
+                self._box.configure(text="", bg=self._bgc, highlightbackground=self._bc, highlightcolor=self._bc)
+        except tk.TclError:
+            pass
+
+    def _enter(self, _e):
+        self._over = True
+        self._refresh()
+
+    def _leave(self, _e):
+        self._over = False
+        self._refresh()
+
+    def _toggle(self, _e=None):
+        self._var.set(self._off if self._checked() else self._on)
+        if self._cmd:
+            self._cmd()
+
+    def get(self):
+        return self._var.get()
+
+    def select(self):
+        self._var.set(self._on)
+
+    def deselect(self):
+        self._var.set(self._off)
+
+
+class PSlider(tk.Canvas):
+    """شريط انزلاق أفقي (بديل CTkSlider)."""
+
+    def __init__(self, master, from_=0, to=100, number_of_steps=None, variable=None, command=None,
+                 width=200, height=18, progress_color=ACCENT, button_color=ACCENT,
+                 button_hover_color=ACCENT_H, fg_color=GRAY, **kw):
+        super().__init__(master, width=sc(width), height=sc(height), bg=_pbg(master), bd=0,
+                         highlightthickness=0, cursor="hand2")
+        self._lo, self._hi = float(from_), float(to)
+        self._steps = number_of_steps
+        self._var = variable
+        self._cmd = command
+        self._pc, self._bc, self._bh, self._tc = progress_color, button_color, button_hover_color, fg_color
+        self._val = self._lo
+        self._over = False
+        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<Button-1>", self._on_mouse)
+        self.bind("<B1-Motion>", self._on_mouse)
+        self.bind("<Enter>", lambda e: self._hover(True))
+        self.bind("<Leave>", lambda e: self._hover(False))
+        if self._var is not None:
+            self._tid = self._var.trace_add("write", self._from_var)
+            self.bind("<Destroy>", self._on_destroy)
+            self._from_var()
+
+    def _on_destroy(self, e):
+        if e.widget is self:
+            try:
+                self._var.trace_remove("write", self._tid)
+            except Exception:  # noqa
+                pass
+
+    def _hover(self, on):
+        self._over = on
+        self._draw()
+
+    def _from_var(self, *_):
+        try:
+            self._val = self._clamp(float(self._var.get()))
+            self._draw()
+        except (tk.TclError, ValueError):
+            pass
+
+    def _clamp(self, v):
+        v = max(self._lo, min(self._hi, v))
+        if self._steps:
+            step = (self._hi - self._lo) / self._steps
+            v = self._lo + round((v - self._lo) / step) * step
+        return v
+
+    def _on_mouse(self, e):
+        pad = sc(9)
+        w = max(1, self.winfo_width() - 2 * pad)
+        frac = max(0.0, min(1.0, (e.x - pad) / w))
+        v = self._clamp(self._lo + frac * (self._hi - self._lo))
+        if v != self._val:
+            self._val = v
+            if self._var is not None:
+                try:
+                    self._var.set(v)
+                except tk.TclError:
+                    pass
+            self._draw()
+            if self._cmd:
+                self._cmd(v)
+
+    def _draw(self):
+        w, h = self.winfo_width(), self.winfo_height()
+        if w <= 2:
+            return
+        self.delete("all")
+        pad, th, r = sc(9), sc(6), sc(8)
+        cy = h // 2
+        span = max(1, w - 2 * pad)
+        frac = 0.0 if self._hi == self._lo else (self._val - self._lo) / (self._hi - self._lo)
+        x = pad + frac * span
+        self.create_line(pad, cy, w - pad, cy, width=th, fill=self._tc, capstyle="round")
+        if x > pad:
+            self.create_line(pad, cy, x, cy, width=th, fill=self._pc, capstyle="round")
+        self.create_oval(x - r, cy - r, x + r, cy + r, fill=self._bh if self._over else self._bc, outline="")
+
+    def set(self, value):
+        self._val = self._clamp(float(value))
+        if self._var is not None:
+            try:
+                self._var.set(self._val)
+            except tk.TclError:
+                pass
+        self._draw()
+
+    def get(self):
+        return self._val
+
+
+class PSegmented(tk.Frame):
+    """أزرار اختيار متجاورة (بديل CTkSegmentedButton)."""
+
+    def __init__(self, master, values=(), variable=None, command=None, fg_color=FIELD, selected_color=ACCENT,
+                 selected_hover_color=ACCENT_H, unselected_color=GRAY, unselected_hover_color=GRAY_H,
+                 text_color=TEXT, font=None, height=28, **kw):
+        super().__init__(master, bg=fg_color, bd=0, highlightthickness=0)
+        self._bgc = fg_color
+        f = font or _default_font()
+        self._var = variable if variable is not None else tk.StringVar(value=values[0] if values else "")
+        self._cmd = command
+        self._cols = (selected_color, selected_hover_color, unselected_color, unselected_hover_color)
+        self._labels = {}
+        self._over = None
+        pady = max(0, (sc(height) - _ls(f)) // 2 - 2)
+        for v in values:
+            lab = tk.Label(self, text=v, font=f, fg=text_color, bd=0, highlightthickness=0,
+                           padx=sc(14), pady=pady, cursor="hand2")
+            lab.pack(side="left", padx=2, pady=2)
+            lab.bind("<Button-1>", lambda e, v=v: self._pick(v))
+            lab.bind("<Enter>", lambda e, v=v: self._hover(v))
+            lab.bind("<Leave>", lambda e: self._hover(None))
+            self._labels[v] = lab
+        self._tid = self._var.trace_add("write", self._refresh)
+        self.bind("<Destroy>", self._on_destroy)
+        self._refresh()
+
+    def _on_destroy(self, e):
+        if e.widget is self:
+            try:
+                self._var.trace_remove("write", self._tid)
+            except Exception:  # noqa
+                pass
+
+    def _hover(self, v):
+        self._over = v
+        self._refresh()
+
+    def _refresh(self, *_):
+        sel, selh, uns, unsh = self._cols
+        cur = self._var.get()
+        for v, lab in self._labels.items():
+            try:
+                if v == cur:
+                    lab.configure(bg=selh if v == self._over else sel)
+                else:
+                    lab.configure(bg=unsh if v == self._over else uns)
+            except tk.TclError:
+                pass
+
+    def _pick(self, v):
+        self._var.set(v)
+        if self._cmd:
+            self._cmd(v)
+
+    def get(self):
+        return self._var.get()
+
+    def set(self, v):
+        self._var.set(v)
+
+
+class PTabview(tk.Frame):
+    """تبويبات (بديل CTkTabview): شريط أزرار في الأعلى وصفحة واحدة ظاهرة (الباقي غير مرسوم نهائياً)."""
+
+    def __init__(self, master, fg_color=BG, border_color=None, border_width=0, corner_radius=12,
+                 segmented_button_fg_color=CARD, segmented_button_selected_color=ACCENT,
+                 segmented_button_selected_hover_color=ACCENT_H, segmented_button_unselected_color=CARD,
+                 segmented_button_unselected_hover_color="#1c1c22", text_color="#ffffff", **kw):
+        bg = _col(fg_color, master)
+        bw = int(border_width or 0)
+        opts = dict(bg=bg, bd=0, highlightthickness=bw)
+        if bw:
+            bc = border_color or BORDER
+            opts.update(highlightbackground=bc, highlightcolor=bc)
+        super().__init__(master, **opts)
+        self._bgc = bg
+        self._cols = (segmented_button_selected_color, segmented_button_selected_hover_color,
+                      segmented_button_unselected_color, segmented_button_unselected_hover_color)
+        self._tc = text_color
+        self._font = font(13, True)
+        self._bar = tk.Frame(self, bg=segmented_button_fg_color, bd=0, highlightthickness=0)
+        self._bar.pack(side="top", pady=(sc(8), sc(4)))
+        self._content = tk.Frame(self, bg=bg, bd=0, highlightthickness=0)
+        self._content.pack(side="top", fill="both", expand=True, padx=sc(10), pady=(0, sc(8)))
+        self._pages = {}
+        self._btns = {}
+        self._cur = None
+        self._over = None
+
+    def set_font(self, f):
+        self._font = f
+        for b in self._btns.values():
+            b.configure(font=f)
+
+    def add(self, name):
+        page = PFrame(self._content, fg_color=self._bgc)
+        self._pages[name] = page
+        b = tk.Label(self._bar, text=name, font=self._font, fg=self._tc, bd=0, highlightthickness=0,
+                     padx=sc(22), pady=sc(6), cursor="hand2")
+        b.pack(side="left", padx=2, pady=3)
+        b.bind("<Button-1>", lambda e, n=name: self.set(n))
+        b.bind("<Enter>", lambda e, n=name: self._hover(n))
+        b.bind("<Leave>", lambda e: self._hover(None))
+        self._btns[name] = b
+        if self._cur is None:
+            self.set(name)
+        else:
+            self._restyle()
+        return page
+
+    def _hover(self, n):
+        self._over = n
+        self._restyle()
+
+    def _restyle(self):
+        sel, selh, uns, unsh = self._cols
+        for n, b in self._btns.items():
+            if n == self._cur:
+                b.configure(bg=selh if n == self._over else sel)
+            else:
+                b.configure(bg=unsh if n == self._over else uns)
+
+    def set(self, name):
+        if name not in self._pages:
+            raise ValueError(f"tab '{name}' not found")
+        if name == self._cur:
+            return
+        if self._cur is not None:
+            self._pages[self._cur].pack_forget()
+        self._cur = name
+        self._pages[name].pack(fill="both", expand=True)
+        self._restyle()
+
+    def get(self):
+        return self._cur or ""
+
+    def tab(self, name):
+        return self._pages[name]
+
+
+class PScrollbar(tk.Canvas):
+    """شريط تمرير عمودي داكن (بديل CTkScrollbar) يرسم المقبض فقط."""
+
+    def __init__(self, master, command=None, width=12, button_color=GRAY, button_hover_color=ACCENT,
+                 fg_color=None, **kw):
+        super().__init__(master, width=sc(width), bg=_col(fg_color, master), bd=0, highlightthickness=0)
+        self._cmd = command
+        self._first, self._last = 0.0, 1.0
+        self._col, self._hov = button_color, button_hover_color
+        self._over = False
+        self._off = None
+        self._thumb = self.create_line(0, 0, 0, 0, width=1, fill=button_color, capstyle="round", state="hidden")
+        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<B1-Motion>", self._motion)
+        self.bind("<ButtonRelease-1>", lambda e: setattr(self, "_off", None))
+        self.bind("<Enter>", lambda e: self._hover(True))
+        self.bind("<Leave>", lambda e: self._hover(False))
+
+    def set(self, first, last):
+        self._first, self._last = float(first), float(last)
+        self._draw()
+
+    def _hover(self, on):
+        self._over = on
+        self.itemconfigure(self._thumb, fill=self._hov if on else self._col)
+
+    def _span(self):
+        h = max(1, self.winfo_height())
+        y0 = self._first * h
+        y1 = max(y0 + sc(24), self._last * h)
+        if y1 > h:
+            y0, y1 = max(0, h - (y1 - y0)), h
+        return y0, y1, h
+
+    def _draw(self):
+        w = self.winfo_width()
+        if w <= 2 or self.winfo_height() <= 2:
+            return
+        if self._last - self._first >= 0.9999:
+            self.itemconfigure(self._thumb, state="hidden")
+            return
+        y0, y1, _h = self._span()
+        t = max(3, w - sc(4))
+        a, b = y0 + t / 2, y1 - t / 2
+        if b < a:
+            a = b = (y0 + y1) / 2
+        self.coords(self._thumb, w / 2, a, w / 2, b)
+        self.itemconfigure(self._thumb, width=t, state="normal", fill=self._hov if self._over else self._col)
+
+    def _press(self, e):
+        if self._cmd is None or self._last - self._first >= 0.9999:
+            return
+        y0, y1, _h = self._span()
+        if y0 <= e.y <= y1:
+            self._off = e.y - y0
+        else:
+            self._cmd("scroll", -1 if e.y < y0 else 1, "pages")
+
+    def _motion(self, e):
+        if self._off is None or self._cmd is None:
+            return
+        h = max(1, self.winfo_height())
+        self._cmd("moveto", max(0.0, min(1.0, (e.y - self._off) / h)))
+
+
+class PScrollFrame(tk.Frame):
+    """إطار قابل للتمرير (بديل CTkScrollableFrame). الكائن نفسه هو الإطار الداخلي الذي توضع فيه العناصر،
+    وأوامر pack/grid/place تُنفَّذ على الحاوية الخارجية."""
+
+    def __init__(self, master, fg_color=None, corner_radius=0, scrollbar_button_color=GRAY,
+                 scrollbar_button_hover_color=ACCENT, **kw):
+        bg = _col(fg_color, master)
+        self._outer = tk.Frame(master, bg=bg, bd=0, highlightthickness=0)
+        self._canvas = tk.Canvas(self._outer, bg=bg, bd=0, highlightthickness=0, yscrollincrement=sc(16))
+        self._sb = PScrollbar(self._outer, command=self._canvas.yview, width=12,
+                              button_color=scrollbar_button_color,
+                              button_hover_color=scrollbar_button_hover_color, fg_color=bg)
+        super().__init__(self._canvas, bg=bg, bd=0, highlightthickness=0)
+        self._bgc = bg
+        self._outer._tsf = self
+        self._win = self._canvas.create_window(0, 0, window=self, anchor="nw")
+        self._canvas.configure(yscrollcommand=self._sb.set)
+        self._sb.pack(side="right", fill="y")
+        self._canvas.pack(side="left", fill="both", expand=True)
+        self._region = None
+        self.bind("<Configure>", self._on_inner)
+        self._canvas.bind("<Configure>", self._on_canvas)
+
+    def _on_inner(self, e):
+        reg = (0, 0, e.width, e.height)
+        if reg != self._region:
+            self._region = reg
+            self._canvas.configure(scrollregion=reg)
+
+    def _on_canvas(self, e):
+        self._canvas.itemconfigure(self._win, width=e.width)
+
+    def scroll_units(self, n):
+        if self._sb._last - self._sb._first >= 0.9999:
+            return
+        self._canvas.yview_scroll(n, "units")
+
+    # الحاوية الخارجية هي التي تدير التموضع
+    def pack(self, *a, **kw):
+        return self._outer.pack(*a, **kw)
+
+    def pack_forget(self):
+        return self._outer.pack_forget()
+
+    def grid(self, *a, **kw):
+        return self._outer.grid(*a, **kw)
+
+    def grid_forget(self):
+        return self._outer.grid_forget()
+
+    def place(self, *a, **kw):
+        return self._outer.place(*a, **kw)
+
+    def place_forget(self):
+        return self._outer.place_forget()
+
+    def destroy(self):
+        try:
+            super().destroy()
+        except Exception:  # noqa
+            pass
+        try:
+            self._outer.destroy()
+        except Exception:  # noqa
+            pass
+
+
+_WHEEL_ROOTS = set()
+
+
+def _bind_wheel(root):
+    """عجلة الماوس: تُمرَّر أقرب PScrollFrame تحت المؤشر (ولا تتدخل مع Text/Listbox لأنها تتمرر بنفسها)."""
+    if root in _WHEEL_ROOTS:
+        return
+    _WHEEL_ROOTS.add(root)
+
+    def target(e):
+        try:
+            w = e.widget.winfo_containing(e.x_root, e.y_root)
+        except Exception:  # noqa
+            return None
+        while w is not None:
+            if isinstance(w, (tk.Text, tk.Listbox)):
+                return None
+            sf = getattr(w, "_tsf", None)
+            if sf is not None:
+                return sf
+            w = getattr(w, "master", None)
+        return None
+
+    def on_wheel(e):
+        sf = target(e)
+        if sf is None:
+            return
+        if sys.platform == "darwin":
+            n = -int(e.delta)
+        else:
+            n = -int(e.delta / 120) or (-1 if e.delta > 0 else 1)
+        sf.scroll_units(n * 3)
+
+    def on_up(e):
+        sf = target(e)
+        if sf is not None:
+            sf.scroll_units(-3)
+
+    def on_down(e):
+        sf = target(e)
+        if sf is not None:
+            sf.scroll_units(3)
+
+    root.bind_all("<MouseWheel>", on_wheel, add="+")
+    root.bind_all("<Button-4>", on_up, add="+")
+    root.bind_all("<Button-5>", on_down, add="+")
+
+
+_GEO_RE = re.compile(r"^(\d+)x(\d+)(.*)$")
+
+
+def _scale_geo(spec):
+    m = _GEO_RE.match(str(spec))
+    if not m:
+        return spec
+    return f"{sc(int(m.group(1)))}x{sc(int(m.group(2)))}{m.group(3)}"
+
+
+def _unscale_geo(spec):
+    m = _GEO_RE.match(str(spec))
+    if not m or SCALE == 1.0:
+        return spec
+    return f"{int(round(int(m.group(1)) / SCALE))}x{int(round(int(m.group(2)) / SCALE))}{m.group(3)}"
+
+
+class _WinMixin:
+    """سلوك مشترك للنافذة الرئيسية ونوافذ الحوار: fg_color + تحجيم geometry/minsize حسب DPI."""
+
+    def configure(self, cnf=None, **kw):
+        kw = _merge(cnf, kw)
+        if "fg_color" in kw:
+            c = kw.pop("fg_color")
+            kw["bg"] = c
+            self._bgc = c
+        if not kw:
+            return None
+        return super().configure(**kw)
+
+    config = configure
+
+    def geometry(self, spec=None):
+        if spec is None:
+            return _unscale_geo(super().geometry())
+        return super().geometry(_scale_geo(spec))
+
+    def minsize(self, width=None, height=None):
+        if width is None:
+            return super().minsize()
+        return super().minsize(sc(width), sc(height))
+
+
+class PToplevel(_WinMixin, tk.Toplevel):
+    def __init__(self, master=None, fg_color=BG, **kw):
+        super().__init__(master, bg=fg_color, **kw)
+        self._bgc = fg_color
+        self.after(40, lambda: _dark_titlebar(self))
+
+
+class PTk(_WinMixin, tk.Tk):
+    def __init__(self, **kw):
+        super().__init__()
+        _init_scale(self)
+        self._bgc = BG
+        tk.Tk.configure(self, bg=BG)
+        _bind_wheel(self)
+        self.after(40, lambda: _dark_titlebar(self))
 
 
 # ----------------------------------------------------------------------------
@@ -342,13 +1313,17 @@ _FONTS = {}
 
 
 def font(size=13, bold=False):
+    """خط tkinter عادي (الحجم بالبكسل ويتبع تكبير الشاشة)."""
     key = (size, bold)
-    if key not in _FONTS:
-        kw = {"size": size, "weight": "bold" if bold else "normal"}
-        if IS_WIN:
-            kw["family"] = "Segoe UI"
-        _FONTS[key] = ctk.CTkFont(**kw)
-    return _FONTS[key]
+    f = _FONTS.get(key)
+    if f is None:
+        fam = "Segoe UI" if IS_WIN else tkfont.nametofont("TkDefaultFont").actual("family")
+        f = _FONTS[key] = tkfont.Font(family=fam, size=-sc(size), weight="bold" if bold else "normal")
+    return f
+
+
+def _default_font():
+    return font(13)
 
 
 def _menu_font():
@@ -847,11 +1822,11 @@ def build_overlay_graph(ov, base_vf="", now_name=None, next_name=None, duration=
 
 
 def lbl(parent, text="", color=TEXT, size=13, bold=False, **kw):
-    return ctk.CTkLabel(parent, text=text, text_color=color, font=font(size, bold), **kw)
+    return PLabel(parent, text=text, text_color=color, font=font(size, bold), **kw)
 
 
 def ent(parent, var, width=12, **kw):
-    e = ctk.CTkEntry(parent, textvariable=var, width=cw(width), height=30, corner_radius=8,
+    e = PEntry(parent, textvariable=var, width=cw(width), height=30, corner_radius=8,
                      border_width=1, fg_color=FIELD, border_color=BORDER, text_color=TEXT,
                      font=font(13), **kw)
     add_context_menu(e)
@@ -859,7 +1834,7 @@ def ent(parent, var, width=12, **kw):
 
 
 def cmb(parent, var, values, width=12, readonly=False, command=None):
-    c = ctk.CTkComboBox(parent, variable=var, values=list(values), width=cw(width) + 24, height=30,
+    c = PCombo(parent, variable=var, values=list(values), width=cw(width) + 24, height=30,
                         corner_radius=8, border_width=1, fg_color=FIELD, border_color=BORDER,
                         button_color=BORDER, button_hover_color=ACCENT,
                         dropdown_fg_color="#121216", dropdown_hover_color=ACCENT,
@@ -877,19 +1852,19 @@ KINDS = {"primary": (ACCENT, ACCENT_H), "neutral": (GRAY, GRAY_H),
 
 def btn(parent, text, command, kind="neutral", width=100, height=30, **kw):
     fg, hv = KINDS[kind]
-    return ctk.CTkButton(parent, text=text, command=command, width=width, height=height,
+    return PButton(parent, text=text, command=command, width=width, height=height,
                          corner_radius=8, fg_color=fg, hover_color=hv, text_color="#ffffff",
                          text_color_disabled="#777777", font=font(13, kind != "neutral"), **kw)
 
 
 def chk(parent, text, var):
-    return ctk.CTkCheckBox(parent, text=text, variable=var, onvalue=True, offvalue=False,
+    return PCheck(parent, text=text, variable=var, onvalue=True, offvalue=False,
                            checkbox_width=20, checkbox_height=20, corner_radius=5, border_width=2,
                            fg_color=ACCENT, hover_color=ACCENT_H, border_color="#4a4a55",
                            text_color=TEXT, font=font(13))
 
 
-class Card(ctk.CTkFrame):
+class Card(PFrame):
     """بطاقة بعنوان؛ ضع المحتوى داخل card.body"""
 
     def __init__(self, master, title=None, **kw):
@@ -897,14 +1872,14 @@ class Card(ctk.CTkFrame):
                          corner_radius=12, **kw)
         if title:
             lbl(self, title, color=ACCENT, size=13, bold=True).pack(anchor="w", padx=14, pady=(8, 0))
-        self.body = ctk.CTkFrame(self, fg_color="transparent")
+        self.body = PFrame(self, fg_color="transparent")
         self.body.pack(fill="both", expand=True, padx=8, pady=(2, 8))
 
 
 def _modal(parent, title, message, buttons, entry_initial=None):
     """نافذة حوار سوداء. buttons = [(نص, قيمة, نوع)]. ترجع dict فيه v (الزر) و t (نص الحقل)."""
     root = parent.winfo_toplevel()
-    top = ctk.CTkToplevel(root)
+    top = PToplevel(root)
     top.title(title)
     top.configure(fg_color=CARD)
     top.resizable(False, False)
@@ -922,7 +1897,7 @@ def _modal(parent, title, message, buttons, entry_initial=None):
         e.pack(padx=26, pady=(0, 10), fill="x")
         e.bind("<Return>", lambda ev: close(buttons[0][1]))
         top.after(250, e.focus_set)
-    row = ctk.CTkFrame(top, fg_color="transparent")
+    row = PFrame(top, fg_color="transparent")
     row.pack(pady=(4, 18))
     for text, val, kind in buttons:
         btn(row, text, lambda v=val: close(v), kind, width=100).pack(side="left", padx=6)
@@ -963,7 +1938,7 @@ def ask_text(parent, title, prompt, initial=""):
 # ----------------------------------------------------------------------------
 # لوحة إعدادات مشتركة (الشبكة + الفيديو + الصوت + وسائط إضافية)
 # ----------------------------------------------------------------------------
-class SettingsPanel(ctk.CTkFrame):
+class SettingsPanel(PFrame):
     def __init__(self, master, port, fps, vb, res, keep_aspect):
         super().__init__(master, fg_color=BG, corner_radius=0)
         v = self.v = SimpleNamespace()
@@ -993,9 +1968,9 @@ class SettingsPanel(ctk.CTkFrame):
         v.ac = tk.StringVar(value="2")
         self.extra = tk.StringVar()
 
-        left = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        left = PFrame(self, fg_color=BG, corner_radius=0)
         left.pack(side="left", anchor="n")
-        right = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        right = PFrame(self, fg_color=BG, corner_radius=0)
         right.pack(side="left", fill="x", expand=True, anchor="n", padx=(8, 0))
 
         # --- الشبكة
@@ -1035,7 +2010,7 @@ class SettingsPanel(ctk.CTkFrame):
         self._field(b, 2, 1, "Tune", v.tune, TUNES, 10)
         self._field(b, 2, 2, "Profile", v.profile, PROFILES, 7)
         self._field(b, 3, 0, "GOP", v.gop, None, 11)
-        row = ctk.CTkFrame(b, fg_color="transparent")
+        row = PFrame(b, fg_color="transparent")
         row.grid(row=4, column=0, columnspan=6, sticky="w", padx=4, pady=(2, 2))
         chk(row, "Max/Buf تلقائي", v.auto_rate).pack(side="left", padx=6)
         chk(row, "فريم ثابت (cfr)", v.cfr).pack(side="left", padx=6)
@@ -1150,7 +2125,7 @@ class SettingsPanel(ctk.CTkFrame):
 # ----------------------------------------------------------------------------
 # قناة أساسية مشتركة
 # ----------------------------------------------------------------------------
-class BaseTab(ctk.CTkFrame):
+class BaseTab(PFrame):
     LABEL = "قناة"
     ROW_TEXT = "القناة:"
     ADD_TEXT = "+ إضافة"
@@ -1182,11 +2157,11 @@ class BaseTab(ctk.CTkFrame):
         self._edits_dlg = None
         self._ov_tmp = []
 
-        opt = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        opt = PFrame(self, fg_color=BG, corner_radius=0)
         opt.pack(fill="x", pady=(2, 6))
         self.build_options(opt)
 
-        ctl = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        ctl = PFrame(self, fg_color=BG, corner_radius=0)
         ctl.pack(fill="x", pady=(8, 2))
         self.btn_start = btn(ctl, "▶  بدء البث", self.start, "green", width=130, height=36)
         self.btn_start.pack(side="left", padx=(0, 6))
@@ -1210,7 +2185,7 @@ class BaseTab(ctk.CTkFrame):
         self.settings.pack(fill="x", pady=(8, 0))
 
         # سجل التشغيل (بيانات الترمنل والأخطاء) في أسفل الصفحة
-        lf = ctk.CTkFrame(self, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
+        lf = PFrame(self, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
         lf.pack(fill="x", pady=(8, 0))
         # tk.Text الأصلي (أسرع بكثير من CTkTextbox عند السجل الطويل)
         self.log = tk.Text(lf, height=8, wrap="word", state="disabled", bg="#050507", fg="#c9d1d9",
@@ -1219,7 +2194,7 @@ class BaseTab(ctk.CTkFrame):
                            font=("Consolas", 10) if IS_WIN else "TkFixedFont")
         self.log.tag_config("cmd", foreground="#7ee787")
         self.log.tag_config("err", foreground="#ff7b72")
-        sb = ctk.CTkScrollbar(lf, command=self.log.yview, width=12)
+        sb = PScrollbar(lf, command=self.log.yview, width=12)
         self.log.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y", padx=(0, 3), pady=8)
         self.log.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
@@ -1252,9 +2227,9 @@ class BaseTab(ctk.CTkFrame):
         if dlg is not None:
             try:
                 if dlg.winfo_exists():
-                    dlg.deiconify()
-                    dlg.lift()
-                    dlg.focus_force()
+                    if dlg.state() == "withdrawn":
+                        dlg.reload()   # نافذة مخفية محفوظة: نحدّث قيمها من إعدادات القناة ونعرضها فوراً
+                    dlg.show()
                     return
             except Exception:  # noqa
                 pass
@@ -1531,7 +2506,7 @@ class ScreenTab(BaseTab):
         self.display = tk.StringVar(value=":0.0")
         self.rx, self.ry, self.rw, self.rh = (tk.StringVar() for _ in range(4))
 
-        r1 = ctk.CTkFrame(box, fg_color="transparent")
+        r1 = PFrame(box, fg_color="transparent")
         r1.pack(fill="x", pady=2)
         chk(r1, "إظهار المؤشر (الماوس)", self.draw_mouse).pack(side="left", padx=8)
         if not IS_WIN:
@@ -1542,7 +2517,7 @@ class ScreenTab(BaseTab):
         if IS_WIN:
             btn(r1, "عرض الأجهزة", self.list_devices, "neutral", width=110).pack(side="left", padx=8)
 
-        r2 = ctk.CTkFrame(box, fg_color="transparent")
+        r2 = PFrame(box, fg_color="transparent")
         r2.pack(fill="x", pady=2)
         lbl(r2, "التقاط منطقة فقط (فارغ = الشاشة كاملة)     X:", MUTED, 12).pack(side="left", padx=(8, 4))
         for var, text in ((self.rx, ""), (self.ry, "Y:"), (self.rw, "العرض:"), (self.rh, "الارتفاع:")):
@@ -1552,16 +2527,43 @@ class ScreenTab(BaseTab):
 
     def list_devices(self):
         ff = self.app.ffmpeg.get().strip() or "ffmpeg"
+        self.q.put(("log", "جاري جلب أجهزة الصوت..."))
 
         def job():
             try:
                 r = subprocess.run([ff, "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
-                                   capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    timeout=20, creationflags=NO_WINDOW)
-                for line in (r.stderr or "").splitlines():
-                    self.q.put(("log", line))
+                raw = r.stdout or b""
+                try:
+                    txt = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    txt = raw.decode("mbcs", errors="replace") if IS_WIN else raw.decode("utf-8", errors="replace")
+                names, mode = [], None
+                for line in txt.splitlines():
+                    low = line.lower()
+                    if "directshow audio devices" in low:
+                        mode = "a"
+                    elif "directshow video devices" in low:
+                        mode = "v"
+                    m = re.search(r'"([^"]+)"', line)
+                    if not m or "alternative name" in low:
+                        continue
+                    if "(audio)" in low or mode == "a":
+                        if m.group(1) not in names:
+                            names.append(m.group(1))
+                if names:
+                    self.q.put(("log", "أجهزة الصوت المتاحة (انسخ الاسم كما هو إلى خانة جهاز الصوت):"))
+                    for n in names:
+                        self.q.put(("log", f'   {n}'))
+                else:
+                    self.q.put(("log", "لم أجد أجهزة صوت. الخرج الكامل من ffmpeg:"))
+                    for line in txt.splitlines():
+                        self.q.put(("log", line))
+            except FileNotFoundError:
+                self.q.put(("log", f"تعذر العثور على ffmpeg ({ff}). اضبط مساره في الإعدادات العامة."))
             except Exception as e:  # noqa
-                self.q.put(("log", f"تعذر عرض الأجهزة: {e}"))
+                self.q.put(("log", f"تعذر عرض أجهزة الصوت: {e}"))
         threading.Thread(target=job, daemon=True).start()
 
     def collect(self):
@@ -1665,7 +2667,7 @@ class UrlTab(BaseTab):
         self.ytdlp_extra = tk.StringVar()
         self.in_extra = tk.StringVar()
 
-        r0 = ctk.CTkFrame(box, fg_color="transparent")
+        r0 = PFrame(box, fg_color="transparent")
         r0.pack(fill="x", pady=2)
         lbl(r0, "الرابط:", MUTED, 12).pack(side="left", padx=(8, 4))
         self.url_entry = ent(r0, self.url_var, 40)
@@ -1673,7 +2675,7 @@ class UrlTab(BaseTab):
         btn(r0, "لصق", self.paste_url, "primary", width=70).pack(side="left", padx=(8, 3))
         btn(r0, "مسح", lambda: self.url_var.set(""), "neutral", width=70).pack(side="left", padx=(3, 6))
 
-        r1 = ctk.CTkFrame(box, fg_color="transparent")
+        r1 = PFrame(box, fg_color="transparent")
         r1.pack(fill="x", pady=2)
         chk(r1, "استخراج الرابط المباشر بـ yt-dlp", self.use_ytdlp).pack(side="left", padx=8)
         lbl(r1, "الصيغة (-f):", MUTED, 12).pack(side="left", padx=(14, 4))
@@ -1682,14 +2684,14 @@ class UrlTab(BaseTab):
                                  "bestvideo+bestaudio/best", "worst"],
             width=24).pack(side="left")
 
-        r1b = ctk.CTkFrame(box, fg_color="transparent")
+        r1b = PFrame(box, fg_color="transparent")
         r1b.pack(fill="x", pady=2)
         chk(r1b, "وضع الأنبوب: yt-dlp -o - | ffmpeg -i pipe:0  (مثل أمر الترمنل تماماً)", self.pipe_mode).pack(
             side="left", padx=8)
         lbl(r1b, "يفتح الرابط عبر yt-dlp مباشرة إلى ffmpeg دون استخراج رابط منفصل", MUTED, 11).pack(
             side="left", padx=8)
 
-        r2 = ctk.CTkFrame(box, fg_color="transparent")
+        r2 = PFrame(box, fg_color="transparent")
         r2.pack(fill="x", pady=2)
         chk(r2, "سرعة طبيعية (-re)", self.realtime).pack(side="left", padx=8)
         chk(r2, "إعادة الاتصال (reconnect)", self.reconnect).pack(side="left", padx=8)
@@ -1697,7 +2699,7 @@ class UrlTab(BaseTab):
         ent(r2, self.delay, 4).pack(side="left")
         lbl(r2, "ثانية", MUTED, 12).pack(side="left", padx=5)
 
-        r3 = ctk.CTkFrame(box, fg_color="transparent")
+        r3 = PFrame(box, fg_color="transparent")
         r3.pack(fill="x", pady=2)
         lbl(r3, "User-Agent:", MUTED, 12).pack(side="left", padx=(8, 4))
         ent(r3, self.ua, 20).pack(side="left")
@@ -1977,22 +2979,22 @@ class PlaylistTab(BaseTab):
         self._panel_rows = []
         self._panel_tick = 0
 
-        main = ctk.CTkFrame(box, fg_color="transparent")
+        main = PFrame(box, fg_color="transparent")
         main.pack(fill="x", padx=4, pady=2)
         self._main_box = main
 
         # شريط جانبي أيسر كبير: كل قنوات قائمة التشغيل مع أزرار التشغيل/الإيقاف والتنقل واسم الملف الحالي
-        side = ctk.CTkFrame(main, fg_color=CARD, border_color=BORDER, border_width=1,
+        side = PFrame(main, fg_color=CARD, border_color=BORDER, border_width=1,
                             corner_radius=8, width=self._side_w, height=self.SIDEBAR_H)
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
         self._side = side
-        hdr = ctk.CTkFrame(side, fg_color="transparent")
+        hdr = PFrame(side, fg_color="transparent")
         hdr.pack(fill="x", padx=6, pady=(5, 1))
         self.ch_count_var = tk.StringVar(value="قنوات قائمة التشغيل")
         lbl(hdr, textvariable=self.ch_count_var, color=ACCENT, size=12, bold=True).pack(side="left", padx=2)
         btn(hdr, "⟳", self.refresh_channels_panel, "neutral", width=28, height=22).pack(side="right")
-        self.ch_panel = ctk.CTkScrollableFrame(side, fg_color="transparent", corner_radius=0,
+        self.ch_panel = PScrollFrame(side, fg_color="transparent", corner_radius=0,
                                                scrollbar_button_color=GRAY,
                                                scrollbar_button_hover_color=ACCENT)
         self.ch_panel.pack(fill="both", expand=True, padx=2, pady=(0, 4))
@@ -2009,28 +3011,28 @@ class PlaylistTab(BaseTab):
         handle.bind("<ButtonRelease-1>", self._drag_end)
         handle.bind("<Double-Button-1>", lambda e: self._set_sidebar_width(self.SIDEBAR_W))
 
-        body = ctk.CTkFrame(main, fg_color="transparent")
+        body = PFrame(main, fg_color="transparent")
         body.pack(side="left", fill="both", expand=True)
-        lf = ctk.CTkFrame(body, fg_color=FIELD, border_color=BORDER, border_width=1, corner_radius=8)
+        lf = PFrame(body, fg_color=FIELD, border_color=BORDER, border_width=1, corner_radius=8)
         lf.pack(side="left", fill="both", expand=True)
         # tk.Listbox الأصلي (سريع حتى مع مئات الملفات)
         self.lb = tk.Listbox(lf, height=8, selectmode="extended", activestyle="none", bg="#0a0a0d", fg=TEXT,
                              selectbackground=ACCENT, selectforeground="#ffffff", bd=0,
                              highlightthickness=0, relief="flat",
                              font=("Segoe UI", 10) if IS_WIN else "TkDefaultFont")
-        sb = ctk.CTkScrollbar(lf, command=self.lb.yview, width=12)
+        sb = PScrollbar(lf, command=self.lb.yview, width=12)
         self.lb.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y", padx=(0, 3), pady=6)
         self.lb.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=6)
 
-        bt = ctk.CTkFrame(body, fg_color="transparent")
+        bt = PFrame(body, fg_color="transparent")
         bt.pack(side="left", padx=(8, 0))
         for text, cmd in (("إضافة ملفات", self.add_files), ("إضافة مجلد", self.add_folder),
                           ("حذف المحدد", self.remove_sel), ("مسح الكل", self.clear_files),
                           ("▲ أعلى", lambda: self.move(-1)), ("▼ أسفل", lambda: self.move(1))):
             btn(bt, text, cmd, "neutral", width=110, height=26).pack(pady=1)
 
-        op = ctk.CTkFrame(box, fg_color="transparent")
+        op = PFrame(box, fg_color="transparent")
         op.pack(fill="x", pady=(4, 2))
         chk(op, "تكرار القائمة", self.loop).pack(side="left", padx=8)
         chk(op, "ترتيب عشوائي", self.shuffle).pack(side="left", padx=8)
@@ -2264,11 +3266,11 @@ class PlaylistTab(BaseTab):
 
     def _make_channel_row(self, idx, tab):
         """صف قناة مضغوط جدا (~نصف الارتفاع السابق): الاسم والأزرار في سطر، واسم الملف والبِتريت/المنفذ في سطر."""
-        row = ctk.CTkFrame(self.ch_panel, fg_color=FIELD, corner_radius=5)
+        row = PFrame(self.ch_panel, fg_color=FIELD, corner_radius=5)
         row.pack(fill="x", padx=2, pady=1)
-        head = ctk.CTkFrame(row, fg_color="transparent")
+        head = PFrame(row, fg_color="transparent")
         head.pack(fill="x", padx=5, pady=(0, 0))
-        name = ctk.CTkLabel(head, text="", text_color=TEXT, font=font(10, True), anchor="w",
+        name = PLabel(head, text="", text_color=TEXT, font=font(10, True), anchor="w",
                             justify="left", cursor="hand2", height=17)
         name.pack(side="left", padx=(0, 3))
         name.bind("<Button-1>", lambda e, t=tab: self._select_channel(t))
@@ -2283,11 +3285,11 @@ class PlaylistTab(BaseTab):
         b_toggle = btn(head, "▶ تشغيل", lambda t=tab: self._toggle_channel(t), "green", width=70, height=19)
         b_toggle.configure(font=font(9, True), corner_radius=4)
         b_toggle.pack(side="right", padx=(3, 1))
-        tail = ctk.CTkFrame(row, fg_color="transparent")
+        tail = PFrame(row, fg_color="transparent")
         tail.pack(fill="x", padx=6, pady=(0, 1))
-        info = ctk.CTkLabel(tail, text="", text_color=MUTED, font=font(9), anchor="e", justify="right", height=17)
+        info = PLabel(tail, text="", text_color=MUTED, font=font(9), anchor="e", justify="right", height=17)
         info.pack(side="right", padx=(5, 0))
-        file_lbl = ctk.CTkLabel(tail, text="📄 —", text_color=MUTED, font=font(9), anchor="w", justify="left",
+        file_lbl = PLabel(tail, text="📄 —", text_color=MUTED, font=font(9), anchor="w", justify="left",
                                 height=17)
         file_lbl.pack(side="left")
         return {"name": name, "toggle": b_toggle, "prev": b_prev, "next": b_next,
@@ -2721,54 +3723,50 @@ class PlaylistTab(BaseTab):
                 self.q.put(("log", "لم ينجح تشغيل أي ملف، تم إيقاف التكرار."))
                 break
 
-class PlaylistEditsDialog(ctk.CTkToplevel):
+class PlaylistEditsDialog(PToplevel):
     """نافذة «✎ التعديلات» لأي قناة (شاشة/رابط/قائمة تشغيل/تشويش): ثلاث صفحات (اللوجو / بيانات العرض / إعلان)."""
 
     def __init__(self, tab):
         super().__init__(tab.winfo_toplevel())
-        self.withdraw()
+        self.withdraw()          # تُبنى مخفية ثم تُعرض دفعة واحدة (بدون وميض)
         self.tab = tab
         self.cfg = tab.overlay_config()
-        self.title(f"✎ التعديلات — {tab.ch_name}")
         self.configure(fg_color=BG)
         try:
             self.transient(tab.winfo_toplevel())
         except Exception:  # noqa
             pass
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        w = max(720, min(840, sw - 60))
-        h = max(540, min(600, sh - 90))
+        self._win_w = max(720, min(840, sw - 60))
+        self._win_h = max(540, min(600, sh - 90))
         self.minsize(680, 520)
 
         self._make_vars()
 
-        top = ctk.CTkFrame(self, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=10)
+        top = PFrame(self, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=10)
         top.pack(fill="x", padx=10, pady=(10, 6))
-        lbl(top, f"تعديلات الفيديو للقناة: {tab.ch_name}", ACCENT, 14, True).pack(anchor="w", padx=12, pady=(8, 0))
+        self._hdr = lbl(top, "", ACCENT, 14, True)
+        self._hdr.pack(anchor="w", padx=12, pady=(8, 0))
         lbl(top, "تُضاف التعديلات فوق الفيديو عند بدء البث (أو إعادة تشغيل القناة)، وتُحفظ مع إعدادات القناة.",
             MUTED, 11).pack(anchor="w", padx=12, pady=(2, 8))
 
-        self.tv = ctk.CTkTabview(self, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=10,
-                                 segmented_button_fg_color=FIELD,
-                                 segmented_button_selected_color=ACCENT,
-                                 segmented_button_selected_hover_color=ACCENT_H,
-                                 segmented_button_unselected_color=CARD,
-                                 segmented_button_unselected_hover_color="#1c1c22",
-                                 text_color="#ffffff")
+        self.tv = PTabview(self, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=10,
+                           segmented_button_fg_color=FIELD,
+                           segmented_button_selected_color=ACCENT,
+                           segmented_button_selected_hover_color=ACCENT_H,
+                           segmented_button_unselected_color=CARD,
+                           segmented_button_unselected_hover_color="#1c1c22",
+                           text_color="#ffffff")
         self.tv.pack(fill="both", expand=True, padx=10, pady=(0, 6))
-        try:
-            self.tv._segmented_button.configure(font=font(13, True))
-        except Exception:  # noqa
-            pass
+        self.tv.set_font(font(13, True))
         self.page_logo = self.tv.add("اللوجو")
         self.page_info = self.tv.add("بيانات العرض")
         self.page_ad = self.tv.add("إعلان")
         self._build_logo_page()
         self._build_info_page()
         self._build_ad_page()
-        self._refresh_logo_info()
 
-        bot = ctk.CTkFrame(self, fg_color="transparent")
+        bot = PFrame(self, fg_color="transparent")
         bot.pack(fill="x", padx=12, pady=(0, 10))
         btn(bot, "استرجاع الافتراضي", self._reset_defaults, "neutral", width=130).pack(side="left", padx=2)
         btn(bot, "حفظ التعديلات", self._save, "green", width=130).pack(side="right", padx=2)
@@ -2776,17 +3774,31 @@ class PlaylistEditsDialog(ctk.CTkToplevel):
 
         self.protocol("WM_DELETE_WINDOW", self._cancel)
         self.bind("<Escape>", lambda e: self._cancel())
-        self.update_idletasks()
-        root = tab.winfo_toplevel()
+        self.reload(refresh_vars=False)
+        self.show()
+
+    def reload(self, refresh_vars=True):
+        """تحديث النافذة من إعدادات القناة الحالية (اسم القناة + القيم المحفوظة)."""
+        self.cfg = self.tab.overlay_config()
+        if refresh_vars:
+            self._set_vars_from(self.cfg)
+        self.title(f"✎ التعديلات — {self.tab.ch_name}")
+        self._hdr.configure(text=f"تعديلات الفيديو للقناة: {self.tab.ch_name}")
+        self._refresh_logo_info()
+        self._on_logo_scale(self.logo_scale.get())
+
+    def show(self):
+        """عرض النافذة في منتصف النافذة الرئيسية وإحضارها للأمام."""
+        root = self.tab.winfo_toplevel()
         try:
-            x = root.winfo_rootx() + max(0, (root.winfo_width() - w) // 2)
-            y = root.winfo_rooty() + max(0, (root.winfo_height() - h) // 3)
-        except Exception:  # noqa
-            x = y = 60
-        self.geometry(f"{w}x{h}+{x}+{y}")
-        self.deiconify()
-        self.lift()
-        try:
+            if self.state() == "withdrawn":
+                self.update_idletasks()
+                w, h = sc(self._win_w), sc(self._win_h)
+                x = root.winfo_rootx() + max(0, (root.winfo_width() - w) // 2)
+                y = root.winfo_rooty() + max(0, (root.winfo_height() - h) // 3)
+                self.geometry(f"{self._win_w}x{self._win_h}+{x}+{y}")
+                self.deiconify()
+            self.lift()
             self.focus_force()
         except Exception:  # noqa
             pass
@@ -2857,24 +3869,16 @@ class PlaylistEditsDialog(ctk.CTkToplevel):
 
     def show_page(self, name):
         """تبديل الصفحة برمجياً (نفس ما يحدث عند الضغط على زر الصفحة في الأعلى)."""
-        if name not in getattr(self.tv, "_tab_dict", {}):
-            return
         try:
-            self.tv._current_name = name
-            self.tv._segmented_button.set(name)
-            self.tv._grid_forget_all_tabs(exclude_name=name)
-            self.tv._set_grid_current_tab()
+            self.tv.set(name)
         except Exception:  # noqa
-            try:
-                self.tv.set(name)
-            except Exception:  # noqa
-                pass
+            pass
 
     # ---- صفحات النافذة
     def _color_row(self, parent, var):
-        box = ctk.CTkFrame(parent, fg_color="transparent")
+        box = PFrame(parent, fg_color="transparent")
         ent(box, var, 8).pack(side="left")
-        sw = ctk.CTkButton(box, text="", width=28, height=28, corner_radius=6, fg_color="#ffffff",
+        sw = PButton(box, text="", width=28, height=28, corner_radius=6, fg_color="#ffffff",
                            hover_color=GRAY_H, border_width=1, border_color=BORDER,
                            command=lambda v=var: self._pick_color(v))
         sw.pack(side="left", padx=(4, 0))
@@ -2903,7 +3907,7 @@ class PlaylistEditsDialog(ctk.CTkToplevel):
     def _build_logo_page(self):
         p = self.page_logo
         chk(p, "تفعيل اللوجو على الفيديو", self.logo_on).pack(anchor="w", padx=14, pady=(12, 8))
-        r = ctk.CTkFrame(p, fg_color="transparent")
+        r = PFrame(p, fg_color="transparent")
         r.pack(fill="x", padx=14, pady=3)
         lbl(r, "ملف اللوجو (PNG بخلفية شفافة أو JPG):", MUTED, 12).pack(side="left", padx=(0, 6))
         ent(r, self.logo_path, 34).pack(side="left", fill="x", expand=True)
@@ -2912,7 +3916,7 @@ class PlaylistEditsDialog(ctk.CTkToplevel):
         self.logo_info_lbl.pack(anchor="w", padx=14, pady=(0, 6))
         self.logo_path.trace_add("write", lambda *a: self._refresh_logo_info())
 
-        r2 = ctk.CTkFrame(p, fg_color="transparent")
+        r2 = PFrame(p, fg_color="transparent")
         r2.pack(fill="x", padx=14, pady=4)
         lbl(r2, "الموضع X (بكسل):", MUTED, 12).pack(side="left")
         ent(r2, self.logo_x, 6).pack(side="left", padx=(4, 14))
@@ -2921,9 +3925,9 @@ class PlaylistEditsDialog(ctk.CTkToplevel):
         lbl(r2, "Scale الحجم %:", MUTED, 12).pack(side="left")
         self.logo_scale_lbl = lbl(r2, f"{int(round(self.logo_scale.get()))}%", TEXT, 12, True, width=52)
         self.logo_scale_lbl.pack(side="left", padx=(4, 0))
-        r3 = ctk.CTkFrame(p, fg_color="transparent")
+        r3 = PFrame(p, fg_color="transparent")
         r3.pack(fill="x", padx=14, pady=(2, 6))
-        self.logo_slider = ctk.CTkSlider(r3, from_=5, to=300, number_of_steps=295,
+        self.logo_slider = PSlider(r3, from_=5, to=300, number_of_steps=295,
                                          variable=self.logo_scale, command=self._on_logo_scale,
                                          progress_color=ACCENT, button_color=ACCENT,
                                          button_hover_color=ACCENT_H, fg_color=GRAY)
@@ -2981,12 +3985,12 @@ class PlaylistEditsDialog(ctk.CTkToplevel):
             ("العدّ العكسي حتى نهاية الفيديو (mm:ss)", "cd"),
         )
         for title, pre in groups:
-            box = ctk.CTkFrame(p, fg_color=FIELD, corner_radius=8)
+            box = PFrame(p, fg_color=FIELD, corner_radius=8)
             box.pack(fill="x", padx=14, pady=4)
-            r1 = ctk.CTkFrame(box, fg_color="transparent")
+            r1 = PFrame(box, fg_color="transparent")
             r1.pack(fill="x", padx=10, pady=(6, 2))
             chk(r1, title, getattr(self, f"{pre}_on")).pack(side="left")
-            r2 = ctk.CTkFrame(box, fg_color="transparent")
+            r2 = PFrame(box, fg_color="transparent")
             r2.pack(fill="x", padx=10, pady=(0, 6))
             lbl(r2, "X (بكسل):", MUTED, 12).pack(side="left")
             ent(r2, getattr(self, f"{pre}_x"), 5).pack(side="left", padx=(4, 10))
@@ -3010,11 +4014,11 @@ class PlaylistEditsDialog(ctk.CTkToplevel):
     def _build_ad_page(self):
         p = self.page_ad
         chk(p, "تفعيل السطر المتحرك (إعلان) على الفيديو", self.tick_on).pack(anchor="w", padx=14, pady=(12, 6))
-        r1 = ctk.CTkFrame(p, fg_color="transparent")
+        r1 = PFrame(p, fg_color="transparent")
         r1.pack(fill="x", padx=14, pady=3)
         lbl(r1, "نص الإعلان:", MUTED, 12).pack(side="left", padx=(0, 6))
         ent(r1, self.tick_text, 48).pack(side="left", fill="x", expand=True)
-        r2 = ctk.CTkFrame(p, fg_color="transparent")
+        r2 = PFrame(p, fg_color="transparent")
         r2.pack(fill="x", padx=14, pady=4)
         lbl(r2, "X (بكسل):", MUTED, 12).pack(side="left")
         ent(r2, self.tick_x, 5).pack(side="left", padx=(4, 12))
@@ -3024,7 +4028,7 @@ class PlaylistEditsDialog(ctk.CTkToplevel):
         ent(r2, self.tick_size, 5).pack(side="left", padx=(4, 12))
         lbl(r2, "لون الخط:", MUTED, 12).pack(side="left")
         self._color_row(r2, self.tick_color).pack(side="left", padx=(4, 0))
-        r3 = ctk.CTkFrame(p, fg_color="transparent")
+        r3 = PFrame(p, fg_color="transparent")
         r3.pack(fill="x", padx=14, pady=4)
         lbl(r3, "السرعة (بكسل/ثانية):", MUTED, 12).pack(side="left")
         ent(r3, self.tick_speed, 5).pack(side="left", padx=(4, 14))
@@ -3069,7 +4073,7 @@ class PlaylistEditsDialog(ctk.CTkToplevel):
         self._refresh_logo_info()
 
     def _cancel(self):
-        self.destroy()
+        self.withdraw()   # إخفاء فقط: إعادة الفتح فورية بدون إعادة بناء
 
     def _save(self):
         specs = (
@@ -3135,7 +4139,7 @@ class PlaylistEditsDialog(ctk.CTkToplevel):
                 app._note("✓ حُفظت تعديلات الفيديو — تُطبَّق عند بدء/إعادة تشغيل القناة")
             except Exception:  # noqa
                 pass
-        self.destroy()
+        self.withdraw()
 
     def destroy(self):
         try:
@@ -3149,7 +4153,7 @@ class PlaylistEditsDialog(ctk.CTkToplevel):
 # ----------------------------------------------------------------------------
 # نافذة تحديد مناطق تجاهل OCR: إطار من الفيديو + مربعات قابلة للتحريك وتغيير الحجم
 # ----------------------------------------------------------------------------
-class IgnoreRegionsDialog(ctk.CTkToplevel):
+class IgnoreRegionsDialog(PToplevel):
     CLR_RECT = "#ff4d4f"
     CLR_BLUR = "#22c55e"
     CLR_SEL = "#ffcc00"
@@ -3193,9 +4197,9 @@ class IgnoreRegionsDialog(ctk.CTkToplevel):
         self.drag = None
         self._resize_job = None
 
-        top = ctk.CTkFrame(self, fg_color=CARD, corner_radius=10, border_width=1, border_color=BORDER)
+        top = PFrame(self, fg_color=CARD, corner_radius=10, border_width=1, border_color=BORDER)
         top.pack(fill="x", padx=10, pady=(10, 6))
-        r1 = ctk.CTkFrame(top, fg_color="transparent")
+        r1 = PFrame(top, fg_color="transparent")
         r1.pack(fill="x", padx=8, pady=(8, 4))
         self.time_var = tk.StringVar(value="0")
         btn(r1, "التقاط من المصدر الحالي", self._load_from_current, "primary", width=170).pack(side="left")
@@ -3207,10 +4211,10 @@ class IgnoreRegionsDialog(ctk.CTkToplevel):
         btn(r1, "إلغاء", self.destroy, "neutral", width=70).pack(side="right", padx=(4, 0))
         btn(r1, "حفظ المناطق", self._save, "primary", width=105).pack(side="right", padx=4)
 
-        r1b = ctk.CTkFrame(top, fg_color="transparent")
+        r1b = PFrame(top, fg_color="transparent")
         r1b.pack(fill="x", padx=8, pady=(0, 4))
         lbl(r1b, "نوع المربع الجديد:", MUTED, 12).pack(side="left")
-        ctk.CTkSegmentedButton(r1b, values=[self.KIND_IGNORE, self.KIND_BLUR], variable=self.kind_var,
+        PSegmented(r1b, values=[self.KIND_IGNORE, self.KIND_BLUR], variable=self.kind_var,
                                fg_color=FIELD, selected_color=ACCENT, selected_hover_color=ACCENT_H,
                                unselected_color=GRAY, unselected_hover_color=GRAY_H,
                                text_color=TEXT, font=font(12)).pack(side="left", padx=(6, 10))
@@ -3218,12 +4222,12 @@ class IgnoreRegionsDialog(ctk.CTkToplevel):
         lbl(r1b, "الأحمر: يُستبعد من فحص OCR  |  الأخضر: يُموَّه دائماً في كل الإطارات بلا حاجة لاكتشافه",
             MUTED, 12).pack(side="left")
 
-        hint = ctk.CTkFrame(top, fg_color="transparent")
+        hint = PFrame(top, fg_color="transparent")
         hint.pack(fill="x", padx=8, pady=(0, 8))
         lbl(hint, "اسحب بالماوس لرسم مربع • انقر على مربع لتحديده ثم اسحبه للتحريك أو اسحب أحد المقابض لتغيير الحجم • Delete يحذف المحدد",
             MUTED, 12).pack(side="left")
 
-        wrap = ctk.CTkFrame(self, fg_color=CARD, corner_radius=10, border_width=1, border_color=BORDER)
+        wrap = PFrame(self, fg_color=CARD, corner_radius=10, border_width=1, border_color=BORDER)
         wrap.pack(fill="both", expand=True, padx=10, pady=(0, 6))
         self.canvas = tk.Canvas(wrap, bg="#050507", highlightthickness=0, cursor="crosshair")
         self.canvas.pack(fill="both", expand=True, padx=6, pady=6)
@@ -3235,7 +4239,7 @@ class IgnoreRegionsDialog(ctk.CTkToplevel):
         self.canvas.bind("<Escape>", self._on_escape)
         self.canvas.bind("<Configure>", self._on_canvas_configure)
 
-        bot = ctk.CTkFrame(self, fg_color="transparent")
+        bot = PFrame(self, fg_color="transparent")
         bot.pack(fill="x", padx=14, pady=(0, 10))
         self.info_var = tk.StringVar(value="لم يتم تحميل إطار بعد")
         lbl(bot, textvariable=self.info_var, color=TEXT, size=12).pack(side="left")
@@ -3575,7 +4579,7 @@ class CensorTab(BaseTab):
         self.delay_sec = tk.StringVar(value="4")
         self.av_trim_ms = tk.StringVar(value="0")
 
-        r0 = ctk.CTkFrame(box, fg_color="transparent")
+        r0 = PFrame(box, fg_color="transparent")
         r0.pack(fill="x", pady=2)
         lbl(r0, "المصدر:", MUTED, 12).pack(side="left", padx=(8, 4))
         cmb(r0, self.src_mode, [self.MODE_CAPTURE, self.MODE_FILE], width=25).pack(side="left")
@@ -3585,7 +4589,7 @@ class CensorTab(BaseTab):
         cmb(r0, self.backend, self.BACKENDS, width=15).pack(side="left")
         btn(r0, "فحص أجهزة الالتقاط", self.list_devices, "neutral", width=140).pack(side="left", padx=10)
 
-        r1 = ctk.CTkFrame(box, fg_color="transparent")
+        r1 = PFrame(box, fg_color="transparent")
         r1.pack(fill="x", pady=2)
         lbl(r1, "ملف الفيديو (للتجربة):", MUTED, 12).pack(side="left", padx=(8, 4))
         ent(r1, self.file_path, 34).pack(side="left", fill="x", expand=True)
@@ -3593,7 +4597,7 @@ class CensorTab(BaseTab):
         chk(r1, "تكرار", self.file_loop).pack(side="left", padx=6)
         chk(r1, "سرعة طبيعية (ألغِها لأقصى سرعة)", self.file_realtime).pack(side="left", padx=6)
 
-        r2 = ctk.CTkFrame(box, fg_color="transparent")
+        r2 = PFrame(box, fg_color="transparent")
         r2.pack(fill="x", pady=2)
         lbl(r2, "دقة الالتقاط (0 = افتراضي الجهاز):  العرض", MUTED, 12).pack(side="left", padx=(8, 4))
         ent(r2, self.cap_w, 5).pack(side="left")
@@ -3606,20 +4610,20 @@ class CensorTab(BaseTab):
         if IS_WIN:
             btn(r2, "عرض أجهزة الصوت", self.list_audio_devices, "neutral", width=125).pack(side="left", padx=8)
 
-        r3 = ctk.CTkFrame(box, fg_color="transparent")
+        r3 = PFrame(box, fg_color="transparent")
         r3.pack(fill="x", pady=2)
         lbl(r3, "صيغة الالتقاط:", MUTED, 12).pack(side="left", padx=(8, 4))
         cmb(r3, self.cap_fourcc, ["تلقائي", "MJPG", "YUY2"], width=9).pack(side="left")
         lbl(r3, "(MJPG يعطي فريمات أكثر وأخف على USB؛ نصيحة: حدّد دقة الالتقاط 1280x720 و FPS 25 لأخف حمل)",
             MUTED, 12).pack(side="left", padx=10)
 
-        r4 = ctk.CTkFrame(box, fg_color="transparent")
+        r4 = PFrame(box, fg_color="transparent")
         r4.pack(fill="x", pady=2)
         lbl(r4, "وضع مزامنة الصوت (جرّب الأوضاع لو تقطّع الصوت):", MUTED, 12).pack(side="left", padx=(8, 4))
         cmb(r4, self.audio_sync, AUDIO_SYNC_MODES, width=30, readonly=True).pack(side="left")
         chk(r4, "فصل الصوت في عملية مستقلة ثم دمجه (3 عمليات)", self.split_audio).pack(side="left", padx=14)
 
-        r5 = ctk.CTkFrame(box, fg_color="transparent")
+        r5 = PFrame(box, fg_color="transparent")
         r5.pack(fill="x", pady=2)
         lbl(r5, "تأخير البث (ثانية، 0 = بدون):", MUTED, 12).pack(side="left", padx=(8, 4))
         ent(r5, self.delay_sec, 5).pack(side="left")
@@ -3641,7 +4645,11 @@ class CensorTab(BaseTab):
         self.allow_mixed = tk.BooleanVar(value=True)
         self.code_pad = tk.StringVar(value="0")
         self.exclude = tk.StringVar()
-        self.margin = tk.StringVar(value="4")
+        self.margin = tk.StringVar(value="2")
+        self.edge_soft = tk.StringVar(value="10")
+        self.glow_cut = tk.StringVar(value="60")
+        self.max_box_w = tk.StringVar(value="0")
+        self.max_box_h = tk.StringVar(value="0")
         self.kernel = tk.StringVar(value="51")
         self.blur_type = tk.StringVar(value="GaussianBlur")
         self.passes = tk.StringVar(value="2")
@@ -3663,7 +4671,7 @@ class CensorTab(BaseTab):
         # مناطق تمويه ثابتة (مربعات مختارة يدوياً): تُموَّه كل إطار بدون OCR
         self.blur_regions = []
 
-        o0 = ctk.CTkFrame(box, fg_color="transparent")
+        o0 = PFrame(box, fg_color="transparent")
         o0.pack(fill="x", pady=2)
         lbl(o0, "الهدف:", MUTED, 12).pack(side="left", padx=(8, 4))
         cmb(o0, self.target_mode, [self.TARGET_RANDOM, self.TARGET_RANDOM_MIX, self.TARGET_PATTERNS], width=30).pack(side="left")
@@ -3676,7 +4684,7 @@ class CensorTab(BaseTab):
         ent(o0, self.code_max, 3).pack(side="left")
         chk(o0, "قبول حروف مختلطة (Aa)", self.allow_mixed).pack(side="left", padx=(10, 4))
 
-        o1 = ctk.CTkFrame(box, fg_color="transparent")
+        o1 = PFrame(box, fg_color="transparent")
         o1.pack(fill="x", pady=2)
         lbl(o1, "هامش الحروف (px):", MUTED, 12).pack(side="left", padx=(8, 4))
         ent(o1, self.margin, 4).pack(side="left")
@@ -3688,10 +4696,14 @@ class CensorTab(BaseTab):
         ent(o1, self.passes, 3).pack(side="left")
         lbl(o1, "شدة التمويه %:", MUTED, 12).pack(side="left", padx=(10, 4))
         ent(o1, self.blur_strength, 4).pack(side="left")
+        lbl(o1, "نعومة الحواف (px):", MUTED, 12).pack(side="left", padx=(10, 4))
+        ent(o1, self.edge_soft, 3).pack(side="left")
+        lbl(o1, "تخفيف توهّج التمويه %:", MUTED, 12).pack(side="left", padx=(10, 4))
+        ent(o1, self.glow_cut, 4).pack(side="left")
         lbl(o1, "لغات OCR:", MUTED, 12).pack(side="left", padx=(12, 4))
         ent(o1, self.langs, 8).pack(side="left")
 
-        o2 = ctk.CTkFrame(box, fg_color="transparent")
+        o2 = PFrame(box, fg_color="transparent")
         o2.pack(fill="x", pady=2)
         lbl(o2, "تشغيل OCR كل (إطارات):", MUTED, 12).pack(side="left", padx=(8, 4))
         ent(o2, self.ocr_every, 4).pack(side="left")
@@ -3702,14 +4714,19 @@ class CensorTab(BaseTab):
         chk(o2, "استخدام GPU", self.gpu).pack(side="left", padx=(12, 6))
         chk(o2, "حفظ صور تحقق (قبل/بعد)", self.save_verify).pack(side="left", padx=6)
 
-        o3 = ctk.CTkFrame(box, fg_color="transparent")
+        o3 = PFrame(box, fg_color="transparent")
         o3.pack(fill="x", pady=2)
         lbl(o3, "هامش إضافي أفقياً للكود (px):", MUTED, 12).pack(side="left", padx=(8, 4))
         ent(o3, self.code_pad, 4).pack(side="left")
+        lbl(o3, "أقصى عرض للنص المموَّه (px):", MUTED, 12).pack(side="left", padx=(14, 4))
+        ent(o3, self.max_box_w, 5).pack(side="left")
+        lbl(o3, "أقصى ارتفاع (px):", MUTED, 12).pack(side="left", padx=(10, 4))
+        ent(o3, self.max_box_h, 5).pack(side="left")
+        lbl(o3, "(0 = بلا حد)", MUTED, 12).pack(side="left", padx=(6, 4))
         lbl(o3, "كلمات مستبعدة من التشويش (اختياري، مفصولة بفاصلة):", MUTED, 12).pack(side="left", padx=(14, 4))
         ent(o3, self.exclude, 40).pack(side="left")
 
-        o5 = ctk.CTkFrame(box, fg_color="transparent")
+        o5 = PFrame(box, fg_color="transparent")
         o5.pack(fill="x", pady=2)
         lbl(o5, "مدة بقاء التمويه بعد آخر اكتشاف (ثانية):", MUTED, 12).pack(side="left", padx=(8, 4))
         ent(o5, self.hold_sec, 5).pack(side="left")
@@ -3717,7 +4734,7 @@ class CensorTab(BaseTab):
             MUTED, 12).pack(side="left", padx=10)
         btn(o5, "تجربة OCR على صور...", self.test_images, "primary", width=170).pack(side="left", padx=10)
 
-        o6 = ctk.CTkFrame(box, fg_color="transparent")
+        o6 = PFrame(box, fg_color="transparent")
         o6.pack(fill="x", pady=2)
         chk(o6, "اشترط ثبات الموضع على الشاشة (نص متراكب):", self.static_only).pack(side="left", padx=(8, 4))
         lbl(o6, "أقصى تحرك (px):", MUTED, 12).pack(side="left", padx=(8, 4))
@@ -3726,13 +4743,13 @@ class CensorTab(BaseTab):
         ent(o6, self.static_need, 3).pack(side="left")
         lbl(o6, "أقصى ميل (درجة، 0 = بدون):", MUTED, 12).pack(side="left", padx=(8, 4))
         ent(o6, self.max_tilt, 4).pack(side="left")
-        o6b = ctk.CTkFrame(box, fg_color="transparent")
+        o6b = PFrame(box, fg_color="transparent")
         o6b.pack(fill="x", pady=(0, 2))
         lbl(o6b, "لا يُموَّه إلا نص يبقى في نفس مكانه على الشاشة (كلمة متراكبة لا تتحرك مع الكاميرا)؛ "
                  "الكلمات المتحركة داخل المشهد تُتجاهل. «تأكيدات» = عدد قراءات OCR المتتالية في نفس الموضع (1 = فوري).",
             MUTED, 12).pack(side="left", padx=8)
 
-        o4 = ctk.CTkFrame(box, fg_color="transparent")
+        o4 = PFrame(box, fg_color="transparent")
         o4.pack(fill="x", pady=2)
         self.ignore_btn = btn(o4, "مناطق تجاهل/تمويه (0 تجاهل، 0 تمويه)...", self.edit_ignore_regions,
                               "neutral", width=250)
@@ -3930,14 +4947,52 @@ class CensorTab(BaseTab):
 
     def list_audio_devices(self):
         ff = self.app.ffmpeg.get().strip() or "ffmpeg"
+        self.q.put(("log", "جاري جلب أجهزة الصوت..."))
 
         def job():
             try:
                 r = subprocess.run([ff, "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
-                                   capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    timeout=20, creationflags=NO_WINDOW)
-                for line in (r.stderr or "").splitlines():
-                    self.q.put(("log", line))
+                raw = r.stdout or b""
+                try:
+                    txt = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    txt = raw.decode("mbcs", errors="replace") if IS_WIN else raw.decode("utf-8", errors="replace")
+                names, mode = [], None
+                for line in txt.splitlines():
+                    low = line.lower()
+                    if "directshow audio devices" in low:
+                        mode = "a"
+                    elif "directshow video devices" in low:
+                        mode = "v"
+                    m = re.search(r'"([^"]+)"', line)
+                    if not m or "alternative name" in low:
+                        continue
+                    if "(audio)" in low or mode == "a":
+                        if m.group(1) not in names:
+                            names.append(m.group(1))
+                if names:
+                    self.q.put(("log", "أجهزة الصوت المتاحة:"))
+                    for n in names:
+                        self.q.put(("log", f'   {n}'))
+                    # اختيار جهاز الكبتشر تلقائياً: الأفضلية لاسم يحوي capture/usb/video/digital audio interface
+                    pick = None
+                    for key in ("capture", "usb", "video", "digital audio interface", "hdmi"):
+                        pick = next((n for n in names if key in n.lower()), None)
+                        if pick:
+                            break
+                    if pick:
+                        self.after(0, lambda v=pick: self.adev.set(v))
+                        self.q.put(("log", f"تم اختيار جهاز الصوت تلقائياً: {pick}"))
+                    else:
+                        self.q.put(("log", "لم أعرف أيها جهاز الكبتشر؛ انسخ الاسم المناسب يدوياً."))
+                else:
+                    self.q.put(("log", "لم أجد أجهزة صوت. الخرج الكامل من ffmpeg:"))
+                    for line in txt.splitlines():
+                        self.q.put(("log", line))
+            except FileNotFoundError:
+                self.q.put(("log", f"تعذر العثور على ffmpeg ({ff}). اضبط مساره في الإعدادات العامة."))
             except Exception as e:  # noqa
                 self.q.put(("log", f"تعذر عرض أجهزة الصوت: {e}"))
         threading.Thread(target=job, daemon=True).start()
@@ -4042,6 +5097,10 @@ class CensorTab(BaseTab):
         cfg.blur_type = self.blur_type.get()
         cfg.passes = inum(self.passes, "عدد مرات التمويه", 1, 10)
         cfg.blur_strength = inum(self.blur_strength, "شدة التمويه", 1, 100)
+        cfg.edge_soft = inum(self.edge_soft, "نعومة الحواف", 0, 40)
+        cfg.glow_cut = inum(self.glow_cut, "تخفيف توهّج التمويه", 0, 100)
+        cfg.max_box_w = inum(self.max_box_w, "أقصى عرض للنص المموَّه", 0, 20000)
+        cfg.max_box_h = inum(self.max_box_h, "أقصى ارتفاع للنص المموَّه", 0, 20000)
         cfg.static_only = bool(self.static_only.get())
         cfg.static_px = inum(self.static_px, "أقصى تحرك للنص", 0, 1000)
         cfg.static_need = inum(self.static_need, "تأكيدات ثبات النص", 1, 20)
@@ -4442,6 +5501,11 @@ class CensorTab(BaseTab):
             y2 = min(h, ry2 + m)
             if rx2 - rx1 < 4 or ry2 - ry1 < 4 or x2 - x1 < 2 or y2 - y1 < 2:
                 continue
+            # حد أقصى لأبعاد النص: ما تجاوزه (عرضاً أو ارتفاعاً) لا يُموَّه (0 = بلا حد)
+            mbw = int(getattr(cfg, "max_box_w", 0) or 0)
+            mbh = int(getattr(cfg, "max_box_h", 0) or 0)
+            if (mbw and rx2 - rx1 > mbw) or (mbh and ry2 - ry1 > mbh):
+                continue
             details.append(((x1, y1, x2, y2), (rx1, ry1, rx2, ry2), text.strip(), conf))
         return details
 
@@ -4763,8 +5827,10 @@ class CensorTab(BaseTab):
                 break
 
     def _apply_blur(self, cv2, cfg, frame, boxes):
-        """يطبق GaussianBlur أو medianBlur داخل حدود كل صندوق (الموسّع بالهامش).
-        شدة التمويه (1-100%) تصغّر الـ Kernel فعلياً: 100 = الحجم الكامل، 50 = نصف القوة تقريباً."""
+        """تمويه كل صندوق ثم دمجه مع الأصل بقناع ناعم الحواف.
+        الصندوق نفسه (النص + الهامش) يُمَوَّه بالكامل 100%، والتدرّج يمتد للخارج فقط بمقدار
+        «نعومة الحواف» (px)، فلا يغطي التمويه مساحة أكبر من الكلام ولا تظهر حدود مستطيلة حادة."""
+        import numpy as np
         k = cfg.kernel
         st = max(1, min(100, int(getattr(cfg, "blur_strength", 100) or 100)))
         if st < 100:
@@ -4772,15 +5838,29 @@ class CensorTab(BaseTab):
             if k % 2 == 0:
                 k += 1
             k = max(3, min(k, cfg.kernel if cfg.kernel % 2 == 1 else cfg.kernel - 1))
+        soft = max(0, int(getattr(cfg, "edge_soft", 10) or 0))
+        glow = max(0.0, min(1.0, float(getattr(cfg, "glow_cut", 60) or 0) / 100.0))
+        sigma = max(0.5, soft / 3.0)
+        e = int(round(soft / 2.0))              # توسيع القناع الكامل قبل التدرّج
+        rad = int(np.ceil(3 * sigma)) + 1 if soft > 0 else 0
+        pad = e + rad                           # منطقة العمل حول الصندوق
         fh, fw = frame.shape[:2]
         for (x1, y1, x2, y2) in boxes:
-            x1 = max(0, int(x1))
-            y1 = max(0, int(y1))
-            x2 = min(fw, int(x2))
-            y2 = min(fh, int(y2))
+            x1 = max(0, int(x1)); y1 = max(0, int(y1))
+            x2 = min(fw, int(x2)); y2 = min(fh, int(y2))
             if x2 - x1 < 2 or y2 - y1 < 2:
                 continue
-            roi = frame[y1:y2, x1:x2]
+            X1 = max(0, x1 - pad); Y1 = max(0, y1 - pad)
+            X2 = min(fw, x2 + pad); Y2 = min(fh, y2 + pad)
+            orig = frame[Y1:Y2, X1:X2]
+            # النص الفاتح يُذيب بياضه في كل المربع فيظهر مستطيلاً أفتح من الخلفية (يبدو كحافة حادة مهما نعّمناها).
+            # نخفف ذلك بخلط الأصل مع خلفية مقدَّرة بالوسيط (الوسيط يتجاهل خطوط الحروف الرفيعة) قبل التمويه.
+            if glow > 0:
+                km = max(15, min(81, int((y2 - y1) * 0.9) | 1))
+                base = cv2.addWeighted(orig, 1.0 - glow, cv2.medianBlur(orig, km), glow, 0)
+            else:
+                base = orig.copy()
+            roi = base.copy()
             for _ in range(cfg.passes):
                 if cfg.blur_type == "medianBlur":
                     mn = min(roi.shape[0], roi.shape[1])
@@ -4792,8 +5872,31 @@ class CensorTab(BaseTab):
                             kk = 3
                         roi = cv2.medianBlur(roi, kk)
                 else:
-                    roi = cv2.GaussianBlur(roi, (k, k), 0)
-            frame[y1:y2, x1:x2] = roi
+                    kk = min(k, (min(roi.shape[0], roi.shape[1]) * 2) | 1)
+                    kk = max(3, kk if kk % 2 == 1 else kk - 1)
+                    roi = cv2.GaussianBlur(roi, (kk, kk), 0)
+            if soft <= 0:
+                frame[Y1:Y2, X1:X2] = roi
+                continue
+            mh, mw = Y2 - Y1, X2 - X1
+
+            def soft_mask(expand, sg):
+                # مستطيل كامل (1.0) يتلاشى للخارج؛ داخل الصندوق نفسه دائماً 1.0
+                m = np.zeros((mh, mw), np.float32)
+                cv2.rectangle(m, (x1 - X1 - expand, y1 - Y1 - expand),
+                              (x2 - X1 + expand - 1, y2 - Y1 + expand - 1), 1.0, -1)
+                r = int(np.ceil(3 * sg)) + 1
+                m = cv2.GaussianBlur(m, (r * 2 + 1, r * 2 + 1), sg, borderType=cv2.BORDER_REPLICATE)
+                m[y1 - Y1:y2 - Y1, x1 - X1:x2 - X1] = 1.0
+                return m
+
+            # تدرّج على مرحلتين (أصلي ← تمويه خفيف ← تمويه كامل) كي تبدو الحافة بلورية لا مجرد تلاشٍ
+            kl = max(5, (k // 4) | 1)
+            light = cv2.GaussianBlur(base, (kl, kl), 0)
+            m_out = soft_mask(e, sigma)
+            m_in = soft_mask(int(round(soft / 4.0)), max(0.5, sigma / 2.0))
+            mid = cv2.blendLinear(light, orig, m_out, 1.0 - m_out)
+            frame[Y1:Y2, X1:X2] = cv2.blendLinear(roi, mid, m_in, 1.0 - m_in)
         return frame
 
     def _delay_of(self, cfg):
@@ -5089,6 +6192,9 @@ class CensorTab(BaseTab):
             else:
                 self.q.put(("log", f"OCR أولي ({first_ms:.0f}ms): لا توجد نصوص مطابقة حالياً"))
 
+            if cfg.mode == self.MODE_CAPTURE and not cfg.s.noaudio and not cfg.adev:
+                self.q.put(("log", "تنبيه: خانة «جهاز الصوت» فارغة، لذلك سيُبث الفيديو بدون صوت. "
+                                   "اضغط «عرض أجهزة الصوت» وانسخ اسم جهاز الكبتشر."))
             split = None
             if getattr(cfg, "split_audio", False) and not cfg.s.noaudio:
                 if cfg.mode == self.MODE_CAPTURE and cfg.adev:
@@ -5547,6 +6653,7 @@ class CensorTab(BaseTab):
         n_blur = len(getattr(cfg, "blur_regions", None) or [])
         self.q.put(("log", f"EasyOCR جاهز (لغات: {', '.join(cfg.langs)}) | الهدف: {goal} "
                            f"| التمويه: {cfg.blur_type} kernel={cfg.kernel} x{cfg.passes} | هامش={cfg.margin}px "
+                           f"| نعومة الحواف={getattr(cfg, 'edge_soft', '-')}px | تخفيف التوهج={getattr(cfg, 'glow_cut', '-')}% "
                            f"| OCR كل {cfg.ocr_every} إطار حتى عرض {cfg.ocr_max_w}px"
                            + (f" | مناطق تجاهل: {n_ign}" if n_ign else "")
                            + (f" | مناطق تمويه ثابتة: {n_blur}" if n_blur else "")))
@@ -5586,7 +6693,7 @@ class CensorTab(BaseTab):
 # ----------------------------------------------------------------------------
 # مدير القنوات: صف علوي (قائمة منسدلة + إضافة/حذف) ثم لوحة القناة المختارة
 # ----------------------------------------------------------------------------
-class ChannelManager(ctk.CTkFrame):
+class ChannelManager(PFrame):
     def __init__(self, master, app, cls):
         super().__init__(master, fg_color=BG, corner_radius=0)
         self.app = app
@@ -5597,9 +6704,9 @@ class ChannelManager(ctk.CTkFrame):
         self.counter = 0
         self.combo_var = tk.StringVar()
 
-        bar = ctk.CTkFrame(self, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
+        bar = PFrame(self, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
         bar.pack(fill="x", pady=(0, 8))
-        inner = ctk.CTkFrame(bar, fg_color="transparent")
+        inner = PFrame(bar, fg_color="transparent")
         inner.pack(fill="x", padx=8, pady=8)
         lbl(inner, cls.ROW_TEXT, MUTED, 13, True).pack(side="left", padx=(6, 6))
         self.combo = cmb(inner, self.combo_var, [], width=32, readonly=True, command=self.on_pick)
@@ -5608,7 +6715,7 @@ class ChannelManager(ctk.CTkFrame):
         btn(inner, cls.DEL_TEXT, self.delete, "danger", width=110).pack(side="left", padx=3)
         btn(inner, "إعادة تسمية", self.rename, "neutral", width=100).pack(side="left", padx=3)
 
-        self.body = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        self.body = PFrame(self, fg_color=BG, corner_radius=0)
         self.body.pack(fill="both", expand=True)
         self.add()
 
@@ -5686,14 +6793,15 @@ class ChannelManager(ctk.CTkFrame):
 # ----------------------------------------------------------------------------
 # النافذة الرئيسية
 # ----------------------------------------------------------------------------
-class App(ctk.CTk):
+class App(PTk):
     def __init__(self):
         super().__init__()
-        self.title("برنامج بث الفيديو عبر UDP  (ffmpeg + yt-dlp)")
+        self.title("برنامج بث الفيديو عبر UDP ")
         try:
             ico = os.path.join(resource_dir(), "app.ico")
             if os.path.isfile(ico):
                 self.iconbitmap(ico)
+                self.iconbitmap(default=ico)
         except Exception:  # noqa
             pass
         self.configure(fg_color=BG)
@@ -5717,28 +6825,28 @@ class App(ctk.CTk):
             ent(b, var, 40).grid(row=r, column=1, sticky="ew", pady=3)
             btn(b, "استعراض", lambda v=var: self.browse(v), "neutral", width=90).grid(row=r, column=2, padx=6)
         btn(b, "فحص الأدوات", self.check_tools, "primary", width=110).grid(row=0, column=3, rowspan=2, padx=8)
-        save_col = ctk.CTkFrame(b, fg_color="transparent")
+        save_col = PFrame(b, fg_color="transparent")
         save_col.grid(row=0, column=4, rowspan=2, padx=(2, 8), sticky="ns")
         btn(save_col, "حفظ الإعدادات", lambda: self.save_settings(show_note=True),
             "primary", width=140).pack(pady=(0, 3))
         btn(save_col, "استرجاع الافتراضيات", self.reset_defaults, "neutral", width=140).pack()
         b.columnconfigure(1, weight=1)
 
-        self.tv = ctk.CTkTabview(
+        self.tv = PTabview(
             self, fg_color=BG, corner_radius=12, border_width=0,
             segmented_button_fg_color=CARD, segmented_button_selected_color=ACCENT,
             segmented_button_selected_hover_color=ACCENT_H, segmented_button_unselected_color=CARD,
             segmented_button_unselected_hover_color="#1c1c22", text_color="#ffffff")
         self.tv.pack(fill="both", expand=True, padx=8, pady=2)
         try:
-            self.tv._segmented_button.configure(font=font(14, True))
+            self.tv.set_font(font(14, True))
         except Exception:  # noqa
             pass
         for cls, title, key in ((ScreenTab, "بث الشاشة", "screen"), (UrlTab, "بث رابط ", "url"),
                                 (PlaylistTab, "قائمة تشغيل", "playlist"), (CensorTab, "تشويش قناة", "censor")):
             page = self.tv.add(title)
             # كل صفحة داخل إطار قابل للتمرير حتى تظهر كل العناصر مهما كان حجم النافذة
-            scroll = ctk.CTkScrollableFrame(page, fg_color=BG, corner_radius=0,
+            scroll = PScrollFrame(page, fg_color=BG, corner_radius=0,
                                             scrollbar_button_color=GRAY,
                                             scrollbar_button_hover_color=ACCENT)
             scroll.pack(fill="both", expand=True)
@@ -5746,7 +6854,7 @@ class App(ctk.CTk):
             mgr.pack(fill="both", expand=True)
             self.managers[key] = mgr
 
-        bar = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        bar = PFrame(self, fg_color=BG, corner_radius=0)
         bar.pack(fill="x", padx=12, pady=(2, 10))
         btn(bar, "إيقاف كل البثوث", self.stop_all, "danger", width=150).pack(side="left")
         lbl(bar, textvariable=self.count_var, color=OK_COLOR, size=13, bold=True).pack(side="left", padx=14)
@@ -6108,7 +7216,7 @@ def run_selftest(out_path=None):
             except Exception as e:  # noqa
                 ver = f"error={e}"
         info.append(f"{name}: exists={ok} path={p} | {ver}")
-    for mod in ("cv2", "numpy", "PIL", "PIL.ImageTk", "customtkinter", "easyocr", "torch", "torchvision"):
+    for mod in ("cv2", "numpy", "PIL", "PIL.ImageTk", "easyocr", "torch", "torchvision"):
         info.append(f"has_module({mod})={has_module(mod)}")
     torch_ok = False
     try:
@@ -6173,8 +7281,7 @@ def main():
         return
     # تقليل زمن انتظار GIL (الافتراضي 5ms) كي لا تتأخر حلقة الفيديو بسبب خيط OCR
     sys.setswitchinterval(0.001)
-    ctk.set_appearance_mode("dark")
-    ctk.set_default_color_theme("blue")
+    enable_dpi_awareness()
     App().mainloop()
 
 

@@ -1,11 +1,11 @@
 {
  "version": 1,
- "tab": "قائمة تشغيل",
+ "tab": "تشويش قناة",
  "tools": {
   "ffmpeg": "ffmpeg",
   "ytdlp": "yt-dlp"
  },
- "geometry": "1536x801+-126+93",
+ "geometry": "1534x800+-145+119",
  "pages": {
   "screen": {
    "current": 0,
@@ -51,11 +51,11 @@
      "extra": {
       "overlay": {
        "logo": {
-        "enabled": true,
-        "path": "C:/Users/Hosny/Videos/gif coff2.gif",
+        "enabled": false,
+        "path": "",
         "x": 20,
         "y": 20,
-        "scale": 30
+        "scale": 100
        },
        "info": {
         "enabled": false,
@@ -82,8 +82,8 @@
         }
        },
        "ticker": {
-        "enabled": true,
-        "text": "شسييييييييييييييي",
+        "enabled": false,
+        "text": "",
         "x": 0,
         "y": 660,
         "size": 30,
@@ -190,7 +190,7 @@
    ]
   },
   "playlist": {
-   "current": 0,
+   "current": 2,
    "channels": [
     {
      "name": "قائمة 1",
@@ -199,7 +199,7 @@
       "shuffle": false,
       "continuous": true,
       "realtime": true,
-      "ch_count_var": "قنوات قائمة التشغيل (8)"
+      "ch_count_var": "قنوات قائمة التشغيل (7)"
      },
      "settings": {
       "vars": {
@@ -231,14 +231,14 @@
      "extra": {
       "overlay": {
        "logo": {
-        "enabled": true,
-        "path": "D:/Program/Python 26/New_Test/python/App/New test/test/ocr_test_out/vlcsnap-2026-12-18-10h40m16s046_blur.png",
-        "x": 200,
+        "enabled": false,
+        "path": "",
+        "x": 20,
         "y": 20,
-        "scale": 20
+        "scale": 100
        },
        "info": {
-        "enabled": true,
+        "enabled": false,
         "name": {
          "enabled": true,
          "x": 20,
@@ -262,8 +262,8 @@
         }
        },
        "ticker": {
-        "enabled": true,
-        "text": "ممميميميميميمميميم",
+        "enabled": false,
+        "text": "",
         "x": 0,
         "y": 660,
         "size": 30,
@@ -272,11 +272,8 @@
         "direction": "rtl"
        }
       },
-      "files": [
-       "D:/Program/Python 26/New_Test/python/App/New test/test/44455.mp4",
-       "C:/Users/Hosny/Videos/حضانة.mp4"
-      ],
-      "sidebar_width": 564
+      "files": [],
+      "sidebar_width": 520
      }
     },
     {
@@ -286,7 +283,7 @@
       "shuffle": false,
       "continuous": true,
       "realtime": true,
-      "ch_count_var": "قنوات قائمة التشغيل (8)"
+      "ch_count_var": "قنوات قائمة التشغيل (7)"
      },
      "settings": {
       "vars": {
@@ -359,10 +356,8 @@
         "direction": "rtl"
        }
       },
-      "files": [
-       "D:/Program/Python 26/New_Test/python/App/New test/test/44455.mp4"
-      ],
-      "sidebar_width": 600
+      "files": [],
+      "sidebar_width": 520
      }
     },
     {
@@ -372,7 +367,7 @@
       "shuffle": false,
       "continuous": true,
       "realtime": true,
-      "ch_count_var": "قنوات قائمة التشغيل (8)"
+      "ch_count_var": "قنوات قائمة التشغيل (7)"
      },
      "settings": {
       "vars": {
@@ -381,7 +376,7 @@
        "ttl": "16",
        "pkt": "1316",
        "vcodec": "libx264",
-       "res": "854x480",
+       "res": "1280x720",
        "fps": "الأصلي",
        "vb": "800",
        "auto_rate": true,
@@ -445,11 +440,8 @@
         "direction": "rtl"
        }
       },
-      "files": [
-       "D:/Program/Python 26/New_Test/python/App/New test/test/44455.mp4",
-       "D:/Program/Python 26/New_Test/python/App/New test/test/44455.mp4"
-      ],
-      "sidebar_width": 475
+      "files": [],
+      "sidebar_width": 520
      }
     },
     {
@@ -459,7 +451,7 @@
       "shuffle": false,
       "continuous": true,
       "realtime": true,
-      "ch_count_var": "قنوات قائمة التشغيل (8)"
+      "ch_count_var": "قنوات قائمة التشغيل (4)"
      },
      "settings": {
       "vars": {
@@ -533,7 +525,7 @@
        }
       },
       "files": [],
-      "sidebar_width": 600
+      "sidebar_width": 520
      }
     },
     {
@@ -543,7 +535,7 @@
       "shuffle": false,
       "continuous": true,
       "realtime": true,
-      "ch_count_var": "قنوات قائمة التشغيل (8)"
+      "ch_count_var": "قنوات قائمة التشغيل (5)"
      },
      "settings": {
       "vars": {
@@ -617,7 +609,7 @@
        }
       },
       "files": [],
-      "sidebar_width": 600
+      "sidebar_width": 520
      }
     },
     {
@@ -627,7 +619,7 @@
       "shuffle": false,
       "continuous": true,
       "realtime": true,
-      "ch_count_var": "قنوات قائمة التشغيل (8)"
+      "ch_count_var": "قنوات قائمة التشغيل (6)"
      },
      "settings": {
       "vars": {
@@ -701,7 +693,7 @@
        }
       },
       "files": [],
-      "sidebar_width": 600
+      "sidebar_width": 520
      }
     },
     {
@@ -785,31 +777,74 @@
        }
       },
       "files": [],
-      "sidebar_width": 600
+      "sidebar_width": 520
      }
-    },
+    }
+   ]
+  },
+  "censor": {
+   "current": 0,
+   "channels": [
     {
-     "name": "قائمة 8",
+     "name": "تشويش 1",
      "vars": {
-      "loop": true,
-      "shuffle": false,
-      "continuous": true,
-      "realtime": true,
-      "ch_count_var": "قنوات قائمة التشغيل (8)"
+      "src_mode": "جهاز التقاط (HDMI-USB)",
+      "dev_index": "0",
+      "backend": "تلقائي",
+      "cap_w": "1920",
+      "cap_h": "1080",
+      "cap_fps": "0",
+      "adev": "Digital Audio Interface (USB3.0 Capture)",
+      "file_path": "D:/Program/Python 26/New_Test/python/App/New test/test/44455.mp4",
+      "file_loop": true,
+      "file_realtime": true,
+      "cap_fourcc": "تلقائي",
+      "audio_sync": "ساعة الحائط + تصحيح خفيف",
+      "split_audio": true,
+      "delay_sec": "4",
+      "av_trim_ms": "0",
+      "target_mode": "كود عشوائي (a-z / A-Z)",
+      "patterns": "",
+      "regex": true,
+      "code_min": "8",
+      "code_max": "16",
+      "allow_mixed": true,
+      "code_pad": "20",
+      "exclude": "",
+      "margin": "4",
+      "edge_soft": "16",
+      "glow_cut": "60",
+      "max_box_w": "700",
+      "max_box_h": "120",
+      "kernel": "51",
+      "blur_type": "medianBlur",
+      "passes": "2",
+      "blur_strength": "100",
+      "static_only": true,
+      "static_px": "16",
+      "static_need": "2",
+      "max_tilt": "8",
+      "langs": "en",
+      "ocr_every": "4",
+      "min_conf": "0.3",
+      "ocr_max_w": "640",
+      "gpu": false,
+      "save_verify": false,
+      "hold_sec": "10"
      },
      "settings": {
       "vars": {
        "ip": "224.2.2.2",
-       "port": "1035",
+       "port": "1028",
        "ttl": "16",
        "pkt": "1316",
        "vcodec": "libx264",
-       "res": "1280x720",
-       "fps": "الأصلي",
-       "vb": "800",
+       "res": "1920x1080",
+       "fps": "25",
+       "vb": "3500",
        "auto_rate": true,
-       "maxrate": "800",
-       "bufsize": "1600",
+       "maxrate": "3500",
+       "bufsize": "7000",
        "preset": "veryfast",
        "tune": "zerolatency",
        "profile": "main",
@@ -860,129 +895,6 @@
        "ticker": {
         "enabled": false,
         "text": "",
-        "x": 0,
-        "y": 660,
-        "size": 30,
-        "color": "#ffffff",
-        "speed": 120,
-        "direction": "rtl"
-       }
-      },
-      "files": [],
-      "sidebar_width": 600
-     }
-    }
-   ]
-  },
-  "censor": {
-   "current": 0,
-   "channels": [
-    {
-     "name": "تشويش 1",
-     "vars": {
-      "src_mode": "ملف فيديو (للتجربة)",
-      "dev_index": "0",
-      "backend": "تلقائي",
-      "cap_w": "0",
-      "cap_h": "0",
-      "cap_fps": "0",
-      "adev": "",
-      "file_path": "D:/Program/Python 26/New_Test/python/App/New test/test/44455.mp4",
-      "file_loop": true,
-      "file_realtime": true,
-      "cap_fourcc": "تلقائي",
-      "audio_sync": "ساعة الحائط + تصحيح خفيف",
-      "split_audio": false,
-      "delay_sec": "4",
-      "av_trim_ms": "0",
-      "target_mode": "كود عشوائي (a-z / A-Z)",
-      "patterns": "",
-      "regex": true,
-      "code_min": "8",
-      "code_max": "16",
-      "allow_mixed": true,
-      "code_pad": "0",
-      "exclude": "",
-      "margin": "4",
-      "kernel": "51",
-      "blur_type": "GaussianBlur",
-      "passes": "2",
-      "blur_strength": "100",
-      "static_only": true,
-      "static_px": "16",
-      "static_need": "2",
-      "max_tilt": "8",
-      "langs": "en",
-      "ocr_every": "4",
-      "min_conf": "0.3",
-      "ocr_max_w": "640",
-      "gpu": true,
-      "save_verify": false,
-      "hold_sec": "2"
-     },
-     "settings": {
-      "vars": {
-       "ip": "224.2.2.2",
-       "port": "1028",
-       "ttl": "16",
-       "pkt": "1316",
-       "vcodec": "libx264",
-       "res": "1280x720",
-       "fps": "25",
-       "vb": "1500",
-       "auto_rate": true,
-       "maxrate": "1500",
-       "bufsize": "3000",
-       "preset": "veryfast",
-       "tune": "zerolatency",
-       "profile": "main",
-       "gop": "40",
-       "cfr": true,
-       "keep_aspect": true,
-       "noaudio": false,
-       "acodec": "aac",
-       "ab": "128",
-       "ar": "44100",
-       "ac": "2"
-      },
-      "extra": ""
-     },
-     "extra": {
-      "overlay": {
-       "logo": {
-        "enabled": true,
-        "path": "C:/Users/Hosny/Pictures/230.jpg",
-        "x": 20,
-        "y": 20,
-        "scale": 30
-       },
-       "info": {
-        "enabled": false,
-        "name": {
-         "enabled": true,
-         "x": 20,
-         "y": 20,
-         "size": 28,
-         "color": "#ffffff"
-        },
-        "next": {
-         "enabled": true,
-         "x": 20,
-         "y": 60,
-         "size": 24,
-         "color": "#ffd166"
-        },
-        "countdown": {
-         "enabled": true,
-         "x": 20,
-         "y": 100,
-         "size": 28,
-         "color": "#ff5c5c"
-        }
-       },
-       "ticker": {
-        "enabled": true,
-        "text": "صثقققققققققققققققققققققققققق",
         "x": 0,
         "y": 660,
         "size": 30,
