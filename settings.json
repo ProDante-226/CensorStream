@@ -788,7 +788,7 @@
     {
      "name": "تشويش 1",
      "vars": {
-      "src_mode": "جهاز التقاط (HDMI-USB)",
+      "src_mode": "ملف فيديو (للتجربة)",
       "dev_index": "0",
       "backend": "تلقائي",
       "cap_w": "1920",
@@ -803,7 +803,7 @@
       "split_audio": true,
       "delay_sec": "4",
       "av_trim_ms": "0",
-      "target_mode": "كود عشوائي (a-z / A-Z)",
+      "target_mode": "كود عشوائي (حروف وأرقام ورموز)",
       "patterns": "",
       "regex": true,
       "code_min": "8",
@@ -816,6 +816,7 @@
       "glow_cut": "60",
       "max_box_w": "700",
       "max_box_h": "120",
+      "max_blur_boxes": "2",
       "kernel": "51",
       "blur_type": "medianBlur",
       "passes": "2",
@@ -826,11 +827,14 @@
       "max_tilt": "8",
       "langs": "en",
       "ocr_every": "4",
+      "ocr_enabled": true,
       "min_conf": "0.3",
       "ocr_max_w": "640",
       "gpu": false,
+      "cpu_threads": "6",
       "save_verify": false,
-      "hold_sec": "10"
+      "hold_sec": "10",
+      "priority_zone": true
      },
      "settings": {
       "vars": {

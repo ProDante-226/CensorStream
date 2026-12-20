@@ -4650,6 +4650,7 @@ class CensorTab(BaseTab):
         self.glow_cut = tk.StringVar(value="60")
         self.max_box_w = tk.StringVar(value="0")
         self.max_box_h = tk.StringVar(value="0")
+        self.max_blur_boxes = tk.StringVar(value="2")
         self.kernel = tk.StringVar(value="51")
         self.blur_type = tk.StringVar(value="GaussianBlur")
         self.passes = tk.StringVar(value="2")
@@ -4661,11 +4662,18 @@ class CensorTab(BaseTab):
         self.max_tilt = tk.StringVar(value="8")
         self.langs = tk.StringVar(value="en")
         self.ocr_every = tk.StringVar(value="4")
+        # مفتاح تشغيل/إيقاف OCR مباشرة أثناء البث (يُقرأ من خيط المعالجة عبر Event)
+        self.ocr_enabled = tk.BooleanVar(value=True)
+        self._ocr_flag = threading.Event()
+        self._ocr_flag.set()
+        self.ocr_enabled.trace_add("write", self._on_ocr_toggle)
         self.min_conf = tk.StringVar(value="0.3")
         self.ocr_max_w = tk.StringVar(value="640")
         self.gpu = tk.BooleanVar(value=True)
+        self.cpu_threads = tk.StringVar(value="6")
         self.save_verify = tk.BooleanVar(value=False)
         self.hold_sec = tk.StringVar(value="2")
+        self.priority_zone = tk.BooleanVar(value=True)
         # مناطق تُستثنى من OCR: قائمة (x1, y1, x2, y2) بإحداثيات نسبية 0..1 من أبعاد الإطار
         self.ignore_regions = []
         # مناطق تمويه ثابتة (مربعات مختارة يدوياً): تُموَّه كل إطار بدون OCR
@@ -4705,6 +4713,7 @@ class CensorTab(BaseTab):
 
         o2 = PFrame(box, fg_color="transparent")
         o2.pack(fill="x", pady=2)
+        chk(o2, "تشغيل OCR", self.ocr_enabled).pack(side="left", padx=(8, 10))
         lbl(o2, "تشغيل OCR كل (إطارات):", MUTED, 12).pack(side="left", padx=(8, 4))
         ent(o2, self.ocr_every, 4).pack(side="left")
         lbl(o2, "حد الثقة:", MUTED, 12).pack(side="left", padx=(12, 4))
@@ -4712,6 +4721,9 @@ class CensorTab(BaseTab):
         lbl(o2, "أقصى عرض للـ OCR (0 = كامل):", MUTED, 12).pack(side="left", padx=(12, 4))
         ent(o2, self.ocr_max_w, 5).pack(side="left")
         chk(o2, "استخدام GPU", self.gpu).pack(side="left", padx=(12, 6))
+        lbl(o2, "أنوية المعالج لـ OCR:", MUTED, 12).pack(side="left", padx=(8, 4))
+        ent(o2, self.cpu_threads, 3).pack(side="left")
+        lbl(o2, "(0 = تلقائي)", MUTED, 11).pack(side="left", padx=(4, 4))
         chk(o2, "حفظ صور تحقق (قبل/بعد)", self.save_verify).pack(side="left", padx=6)
 
         o3 = PFrame(box, fg_color="transparent")
@@ -4723,6 +4735,8 @@ class CensorTab(BaseTab):
         lbl(o3, "أقصى ارتفاع (px):", MUTED, 12).pack(side="left", padx=(10, 4))
         ent(o3, self.max_box_h, 5).pack(side="left")
         lbl(o3, "(0 = بلا حد)", MUTED, 12).pack(side="left", padx=(6, 4))
+        lbl(o3, "أقصى عدد مربعات تمويه:", MUTED, 12).pack(side="left", padx=(14, 4))
+        ent(o3, self.max_blur_boxes, 3).pack(side="left")
         lbl(o3, "كلمات مستبعدة من التشويش (اختياري، مفصولة بفاصلة):", MUTED, 12).pack(side="left", padx=(14, 4))
         ent(o3, self.exclude, 40).pack(side="left")
 
@@ -4732,6 +4746,7 @@ class CensorTab(BaseTab):
         ent(o5, self.hold_sec, 5).pack(side="left")
         lbl(o5, "(كلما وجد OCR الهدف في نفس المكان يُعاد عدّ المدة من جديد؛ 0 = بدون احتفاظ)",
             MUTED, 12).pack(side="left", padx=10)
+        chk(o5, "أولوية منطقة الهدف (قراءة سريعة لمكانه)", self.priority_zone).pack(side="left", padx=(6, 6))
         btn(o5, "تجربة OCR على صور...", self.test_images, "primary", width=170).pack(side="left", padx=10)
 
         o6 = PFrame(box, fg_color="transparent")
@@ -5101,6 +5116,7 @@ class CensorTab(BaseTab):
         cfg.glow_cut = inum(self.glow_cut, "تخفيف توهّج التمويه", 0, 100)
         cfg.max_box_w = inum(self.max_box_w, "أقصى عرض للنص المموَّه", 0, 20000)
         cfg.max_box_h = inum(self.max_box_h, "أقصى ارتفاع للنص المموَّه", 0, 20000)
+        cfg.max_boxes = inum(self.max_blur_boxes, "أقصى عدد مربعات تمويه", 0, 50)
         cfg.static_only = bool(self.static_only.get())
         cfg.static_px = inum(self.static_px, "أقصى تحرك للنص", 0, 1000)
         cfg.static_need = inum(self.static_need, "تأكيدات ثبات النص", 1, 20)
@@ -5118,7 +5134,10 @@ class CensorTab(BaseTab):
         if not (0.0 <= cfg.min_conf <= 1.0):
             raise ValueError("حد الثقة يجب أن يكون بين 0 و 1")
         cfg.ocr_max_w = inum(self.ocr_max_w, "أقصى عرض للـ OCR", 0)
+        cfg.ocr_flag = self._ocr_flag
         cfg.gpu = self.gpu.get()
+        cfg.priority_zone = bool(self.priority_zone.get())
+        cfg.cpu_threads = inum(self.cpu_threads, "أنوية المعالج لـ OCR", 0, 512)
         cfg.save_verify = self.save_verify.get()
         cfg.ignore_regions = [tuple(r) for r in getattr(self, "ignore_regions", [])]
         cfg.blur_regions = [tuple(r) for r in getattr(self, "blur_regions", [])]
@@ -5173,20 +5192,35 @@ class CensorTab(BaseTab):
             f = cfg.cap_fps if (cfg.mode == self.MODE_CAPTURE and cfg.cap_fps > 0) else 25.0
         return f
 
-    def _tune_cpu_threads(self):
-        """OCR على المعالج: كانت أنويتان فقط تجعل قراءة الإطار ~ثانية كاملة، فيقلّ عدد نوبات
-        OCR داخل مدة الاحتفاظ فينقطع التمويه لفترات. نستخدم نصف الأنوية (بحد أقصى 6) ونترك
-        الباقي لفك الترميز و x264 حتى لا تتجمد حلقة الفيديو."""
+    def _tune_cpu_threads(self, cfg=None):
+        """عدد أنوية المعالج التي يستخدمها OCR (PyTorch). القيمة من الخانة (الافتراضي 6، و0 = تلقائي: نصف الأنوية).
+        الزيادة تسرّع القراءة لكن بعائد متناقص، وتجاوز عدد الأنوية الفعلية لا يفيد؛ ويُفضَّل ترك أنوية حرة
+        لفك الترميز وx264 حتى لا تتجمد حلقة الفيديو."""
         try:
             import torch
             total = os.cpu_count() or 4
-            n = max(2, min(6, total // 2))
+            want = int(getattr(cfg, "cpu_threads", 6) or 0) if cfg is not None else 6
+            n = max(1, min(total, want)) if want > 0 else max(2, total // 2)
             torch.set_num_threads(n)
             try:
                 torch.set_num_interop_threads(1)
             except Exception:  # noqa: لا يمكن تغييرها بعد بدء عمليات متوازية
                 pass
             self.q.put(("log", f"OCR على المعالج: {n} أنوية من {total} (الباقي لفك الترميز والترميز)"))
+        except Exception:  # noqa
+            pass
+
+    def _on_ocr_toggle(self, *_):
+        try:
+            on = bool(self.ocr_enabled.get())
+        except Exception:  # noqa
+            return
+        if on:
+            self._ocr_flag.set()
+        else:
+            self._ocr_flag.clear()
+        try:
+            self.q.put(("log", "OCR: يعمل" if on else "OCR: متوقف (لا قراءة ولا تمويه تلقائي، وتبقى مناطق التمويه الثابتة)"))
         except Exception:  # noqa
             pass
 
@@ -5197,6 +5231,8 @@ class CensorTab(BaseTab):
             cached = _OCR_READERS.get(key)
             if cached is not None:
                 self.q.put(("log", "استخدام نموذج EasyOCR المحمّل مسبقاً (بدون إعادة تحميل)"))
+                if not cfg.gpu:
+                    self._tune_cpu_threads(cfg)
                 return cached
             use_gpu = bool(cfg.gpu)
             if use_gpu:
@@ -5223,13 +5259,13 @@ class CensorTab(BaseTab):
             self.q.put(("log", f"جاري تحميل EasyOCR (اللغات: {', '.join(cfg.langs)}، GPU: "
                                f"{'نعم' if use_gpu else 'لا'})... أول تشغيل قد ينزّل النماذج"))
             if not use_gpu:
-                self._tune_cpu_threads()
+                self._tune_cpu_threads(cfg)
             try:
                 reader = easyocr.Reader(cfg.langs, gpu=use_gpu, verbose=False)
             except Exception as e:  # noqa
                 if use_gpu:
                     self.q.put(("log", f"تعذر استخدام GPU ({e})؛ سيتم استخدام CPU"))
-                    self._tune_cpu_threads()
+                    self._tune_cpu_threads(cfg)
                     reader = easyocr.Reader(cfg.langs, gpu=False, verbose=False)
                 else:
                     raise
@@ -5315,7 +5351,7 @@ class CensorTab(BaseTab):
             kw["allowlist"] = string.ascii_letters + " "
         return kw
 
-    def _ocr_items(self, cv2, reader, cfg, frame, max_w=None):
+    def _ocr_items(self, cv2, reader, cfg, frame, max_w=None, skip_ignore=False):
         """OCR خام على الإطار؛ يرجع قائمة {box, text, conf} بإحداثيات الإطار الأصلي.
         max_w: تجاوز «أقصى عرض للـ OCR» لهذه القراءة (يستخدمه الضبط التلقائي على المعالج)."""
         h, w = frame.shape[:2]
@@ -5326,7 +5362,7 @@ class CensorTab(BaseTab):
             scale = w / float(limit)
             nh = max(1, int(round(h / scale)))
             img = cv2.resize(frame, (int(limit), nh), interpolation=cv2.INTER_AREA)
-        regions = getattr(cfg, "ignore_regions", None) or []
+        regions = [] if skip_ignore else (getattr(cfg, "ignore_regions", None) or [])
         if regions:
             # تغطية مناطق التجاهل بلون موحّد قبل OCR حتى لا يكتشف النصوص داخلها
             img = img.copy()
@@ -5474,10 +5510,10 @@ class CensorTab(BaseTab):
                     i += 1
         return out
 
-    def _detect_details(self, cv2, reader, cfg, frame, raw_out=None, max_w=None):
+    def _detect_details(self, cv2, reader, cfg, frame, raw_out=None, max_w=None, skip_ignore=False):
         """OCR على الإطار؛ يرجع قائمة (صندوق موسّع، صندوق النص الخام، النص، الثقة)."""
         h, w = frame.shape[:2]
-        items = self._ocr_items(cv2, reader, cfg, frame, max_w=max_w)
+        items = self._ocr_items(cv2, reader, cfg, frame, max_w=max_w, skip_ignore=skip_ignore)
         if raw_out is not None:
             raw_out.extend(items)
         if getattr(cfg, "static_only", False):
@@ -5679,6 +5715,10 @@ class CensorTab(BaseTab):
                         break
             if not dup:
                 keep.append(t)
+        mx = int(getattr(cfg, "max_boxes", 0) or 0) if cfg is not None else 0
+        if mx > 0 and len(keep) > mx:
+            # المسارات الحالية (المؤكدة أولاً) تحتفظ بمكانها، وما زاد من اكتشافات جديدة يُتجاهل
+            keep = sorted(keep, key=lambda t: 0 if t.get("ok", True) else 1)[:mx]
         return keep
 
     def _track_boxes(self, cv2, frame, tracks, cfg):
@@ -5736,6 +5776,27 @@ class CensorTab(BaseTab):
             boxes.append((x1, y1, x2, y2))
         return boxes
 
+    def _detect_hot(self, cv2, reader, cfg, frame, hot):
+        """قراءة سريعة لمناطق صغيرة حول آخر مكان ظهر فيه الهدف (بدقة الفيديو الأصلية دون تصغير الإطار كله)."""
+        h, w = frame.shape[:2]
+        out = []
+        for z in hot:
+            bw, bh = z[2] - z[0], z[3] - z[1]
+            px = max(40, int(bw * 0.25))
+            py = max(30, int(bh * 1.0))
+            cx1, cy1 = max(0, z[0] - px), max(0, z[1] - py)
+            cx2, cy2 = min(w, z[2] + px), min(h, z[3] + py)
+            crop = frame[cy1:cy2, cx1:cx2]
+            if crop.shape[0] < 8 or crop.shape[1] < 8:
+                continue
+            for (exp, raw, text, conf) in self._detect_details(cv2, reader, cfg, crop, max_w=1000, skip_ignore=True):
+                e = (max(0, exp[0] + cx1), max(0, exp[1] + cy1), min(w, exp[2] + cx1), min(h, exp[3] + cy1))
+                r = (raw[0] + cx1, raw[1] + cy1, raw[2] + cx1, raw[3] + cy1)
+                if any(self._same_place(r, o[1], 6) for o in out):
+                    continue
+                out.append((e, r, text, conf))
+        return out
+
     def _ocr_worker(self, cv2, reader, cfg, st, lock, evt, stop_ev):
         """خيط OCR خلفي: يعالج أحدث إطار مطلوب دون إيقاف تدفق الإطارات إلى ffmpeg.
 
@@ -5750,6 +5811,9 @@ class CensorTab(BaseTab):
             # على المعالج: الهدف ألا تتجاوز القراءة ثلث مدة الاحتفاظ (حتى لا ينقطع التمويه)
             target = max(0.05, hold / 3.0) if hold > 0 else 0.5
         conf_max = int(getattr(cfg, "ocr_max_w", 0) or 0)
+        hot, cycle, hot_logged = [], 0, False
+        hot_keep = 10.0                              # ثوانٍ: تُهمل المنطقة إن لم يظهر فيها الهدف
+        full_every = max(2, int(getattr(cfg, "prio_full_every", 3) or 3))   # مسح كامل كل N قراءات
         hi = lo = 0
         cur_w = None
         ema = 0.0
@@ -5773,16 +5837,38 @@ class CensorTab(BaseTab):
                 cur_w = hi
                 st["ocr_w"] = cur_w
             t0 = time.monotonic()
+            full_scan = True
             try:
-                details = self._detect_details(cv2, reader, cfg, job, max_w=cur_w)
+                prio = bool(getattr(cfg, "priority_zone", False))
+                now_t = time.monotonic()
+                if prio:
+                    hot = [z for z in hot if now_t - z[4] <= hot_keep]
+                cycle += 1
+                details = []
+                if prio and hot and (cycle % full_every != 0):
+                    # أولوية المنطقة: نبدأ بقراءة سريعة حول مكان آخر ظهور للهدف
+                    details = self._detect_hot(cv2, reader, cfg, job, hot)
+                    full_scan = not details       # لم نجده هناك؟ مسح كامل فوراً (ربما تحرك أو اختفى)
+                if full_scan:
+                    details = self._detect_details(cv2, reader, cfg, job, max_w=cur_w)
+                if prio and details:
+                    for d in details:
+                        r = d[1]
+                        hot = [z for z in hot if not self._same_place(r, z[:4], 6)]
+                        hot.append([r[0], r[1], r[2], r[3], now_t])
+                    hot = hot[-max(1, int(getattr(cfg, "max_boxes", 0) or 4)):]
+                    if not hot_logged:
+                        hot_logged = True
+                        self.q.put(("log", "أولوية المنطقة: سأقرأ مكان الهدف أولاً بقراءة سريعة، ومسح كامل دوري للبحث عن أهداف جديدة"))
                 tracks = self._build_tracks(cv2, job, details, cfg=cfg) if details else []
             except Exception as e:  # noqa
                 self.q.put(("log", f"خطأ في OCR: {e}"))
                 tracks = []
             ms = (time.monotonic() - t0) * 1000.0
-            ema = ms if ema <= 0.0 else (ema * 0.65 + ms * 0.35)
-            # ضبط تلقائي لعرض القراءة حتى يبقى زمن الإطار قريباً من الهدف
-            if hi > lo:
+            if full_scan:
+                ema = ms if ema <= 0.0 else (ema * 0.65 + ms * 0.35)
+            # ضبط تلقائي لعرض القراءة حتى يبقى زمن الإطار قريباً من الهدف (يقيسه المسح الكامل فقط)
+            if full_scan and hi > lo:
                 now = time.monotonic()
                 if ema > 1.25 * target * 1000.0 and cur_w > lo and now - last_tune > 1.2:
                     ratio = max(0.45, min(0.85, (target * 1000.0 / ema) ** 0.5))
@@ -6338,7 +6424,8 @@ class CensorTab(BaseTab):
 
                 # جدولة OCR في الخلفية: كلما انتهى العامل وكان مرّ ما لا يقل عن N إطارات
                 with lock:
-                    if (frame_idx > 0 and st["pending"] is None and not st["busy"]
+                    ocr_on = cfg.ocr_flag.is_set() if getattr(cfg, "ocr_flag", None) is not None else True
+                    if (ocr_on and frame_idx > 0 and st["pending"] is None and not st["busy"]
                             and frame_idx - last_submit >= cfg.ocr_every):
                         st["pending"] = f.copy()
                         st["trig_frame"] = frame_idx
@@ -6351,6 +6438,12 @@ class CensorTab(BaseTab):
                     ocr_period = st.get("period", 0.0)
                     ocr_w = st.get("ocr_w", 0)
 
+                if not ocr_on:
+                    # OCR متوقف: لا نتائج جديدة ولا تمويه تلقائي متبقٍّ؛ فقط المناطق الثابتة
+                    incoming = None
+                    st["pending"] = None
+                    if tracks:
+                        tracks = []
                 if incoming is not None:
                     # كل اكتشاف جديد (في نفس المنطقة أو منطقة جديدة) يُعيد عدّ مدة الاحتفاظ من الصفر
                     tracks = self._merge_tracks(tracks, incoming, frame_idx, cfg)
@@ -6603,6 +6696,10 @@ class CensorTab(BaseTab):
                 self.q.put(("log", f"    ⇒ تشويش: '{d[2]}'  ثقة {d[3]:.2f}"))
             if not details:
                 self.q.put(("log", "    لم يُطابق أي نص: راجع النصوص الخام أعلاه (طول الكود/حد الثقة/وضع الهدف)"))
+            mx = int(getattr(cfg, "max_boxes", 0) or 0)
+            if mx > 0 and len(details) > mx:
+                self.q.put(("log", f"    تجاهل {len(details) - mx} مربع زائد (الحد الأقصى {mx}؛ الأعلى ثقة هو المعتمد)"))
+                details = sorted(details, key=lambda d: -d[3])[:mx]
             boxes = [d[0] for d in details]
             for r in (getattr(cfg, "blur_regions", None) or []):
                 try:
@@ -6791,12 +6888,319 @@ class ChannelManager(PFrame):
 
 
 # ----------------------------------------------------------------------------
+# نافذة تحديث/تثبيت المتطلبات (ffmpeg + yt-dlp + مكتبات بايثون + نماذج EasyOCR)
+# ----------------------------------------------------------------------------
+FFMPEG_ZIP_URLS = (
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+)
+YTDLP_WIN_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+# (اسم الاستيراد، اسم حزمة pip)
+PIP_LIBS = (("numpy", "numpy"), ("cv2", "opencv-python"), ("PIL", "Pillow"), ("easyocr", "easyocr"))
+
+
+def writable_tools_dir():
+    """مجلد لحفظ الأدوات المنزَّلة: بجانب البرنامج إن أمكن الكتابة فيه، وإلا مجلد المستخدم."""
+    d = app_dir()
+    try:
+        probe = os.path.join(d, ".w_test")
+        with open(probe, "w") as f:
+            f.write("1")
+        os.remove(probe)
+        return d
+    except OSError:
+        d = os.path.join(os.path.expanduser("~"), "UDPStreamerTools")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+
+class SetupDialog(PToplevel):
+    """ينزّل ويثبّت كل ما يحتاجه البرنامج من الإنترنت، مع سجل مباشر لكل خطوة."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("تحديث الأدوات والمكتبات")
+        self.configure(fg_color=BG)
+        try:
+            self.transient(app)
+        except Exception:  # noqa
+            pass
+        self.geometry("760x560")
+        self.minsize(620, 420)
+        self.q = queue.Queue()
+        self.running = False
+        self.frozen = bool(getattr(sys, "frozen", False))
+
+        self.v_ffmpeg = tk.BooleanVar(value=True)
+        self.v_ytdlp = tk.BooleanVar(value=True)
+        self.v_pip = tk.BooleanVar(value=not self.frozen)
+        self.v_models = tk.BooleanVar(value=True)
+        self.v_force = tk.BooleanVar(value=False)
+        self.langs = tk.StringVar(value="en")
+
+        top = Card(self, "ما الذي تريد تثبيته/تحديثه؟")
+        top.pack(fill="x", padx=12, pady=(10, 4))
+        b = top.body
+        chk(b, "ffmpeg (تنزيل تلقائي على ويندوز)", self.v_ffmpeg).pack(anchor="w", padx=8, pady=2)
+        chk(b, "yt-dlp (تنزيل / تحديث لأحدث إصدار)", self.v_ytdlp).pack(anchor="w", padx=8, pady=2)
+        chk(b, "مكتبات بايثون: numpy / opencv / Pillow / easyocr (pip)", self.v_pip).pack(anchor="w", padx=8, pady=2)
+        r = PFrame(b, fg_color="transparent")
+        r.pack(fill="x", padx=8, pady=2)
+        chk(r, "تحميل نماذج EasyOCR للّغات:", self.v_models).pack(side="left")
+        ent(r, self.langs, 12).pack(side="left", padx=6)
+        lbl(r, "مثال: en  أو  en,ar", MUTED, 11).pack(side="left")
+        chk(b, "إعادة التنزيل/التحديث حتى لو كان موجوداً", self.v_force).pack(anchor="w", padx=8, pady=2)
+        if self.frozen:
+            lbl(b, "ملاحظة: هذه نسخة exe، مكتباتها مدمجة داخلها ولا تُثبَّت بـ pip. إن كانت ناقصة فأعد بناء exe "
+                   "من جهاز فيه المكتبات (build.bat).", "#f2c14e", 11).pack(anchor="w", padx=8, pady=(2, 4))
+
+        bar = PFrame(self, fg_color="transparent")
+        bar.pack(fill="x", padx=12, pady=4)
+        self.btn_go = btn(bar, "ابدأ التنزيل والتثبيت", self.go, "green", width=190, height=34)
+        self.btn_go.pack(side="left")
+        btn(bar, "إغلاق", self.destroy, "neutral", width=90, height=34).pack(side="left", padx=8)
+
+        lf = PFrame(self, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
+        lf.pack(fill="both", expand=True, padx=12, pady=(4, 10))
+        self.log = tk.Text(lf, wrap="word", state="disabled", bg="#050507", fg="#c9d1d9", bd=0,
+                           highlightthickness=0, relief="flat", padx=10, pady=8, selectbackground=ACCENT,
+                           font=("Consolas", 10) if IS_WIN else "TkFixedFont")
+        self.log.tag_config("ok", foreground="#7ee787")
+        self.log.tag_config("err", foreground="#ff7b72")
+        sb = PScrollbar(lf, command=self.log.yview, width=12)
+        self.log.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y", padx=(0, 3), pady=8)
+        self.log.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
+        self._say("جاهز. اختر ما تريد ثم اضغط «ابدأ». يلزم اتصال بالإنترنت.")
+        self.after(120, self._pump)
+
+    # ---- سجل آمن بين الخيوط
+    def _say(self, text, tag=None):
+        try:
+            self.log.configure(state="normal")
+            self.log.insert("end", text + "\n", tag or ())
+            self.log.see("end")
+            self.log.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+    def _pump(self):
+        try:
+            while True:
+                kind, val = self.q.get_nowait()
+                if kind == "log":
+                    self._say(val)
+                elif kind == "ok":
+                    self._say(val, "ok")
+                elif kind == "err":
+                    self._say(val, "err")
+                elif kind == "done":
+                    self.running = False
+                    self.btn_go.configure(state="normal")
+                    self._apply_paths()
+        except queue.Empty:
+            pass
+        try:
+            if self.winfo_exists():
+                self.after(120, self._pump)
+        except tk.TclError:
+            pass
+
+    def L(self, t):
+        self.q.put(("log", t))
+
+    def OK(self, t):
+        self.q.put(("ok", t))
+
+    def ER(self, t):
+        self.q.put(("err", t))
+
+    def _apply_paths(self):
+        """بعد انتهاء التنزيل: يضبط مسارات ffmpeg/yt-dlp في النافذة الرئيسية إن لم تكن صالحة."""
+        for var, name in ((self.app.ffmpeg, "ffmpeg"), (self.app.ytdlp, "yt-dlp")):
+            cur = var.get().strip()
+            if not cur or not tool_exists(cur):
+                new = find_tool(name)
+                if tool_exists(new):
+                    var.set(new)
+                    continue
+                cand = os.path.join(writable_tools_dir(), name + (".exe" if IS_WIN else ""))
+                if os.path.isfile(cand):
+                    var.set(cand)
+
+    def go(self):
+        if self.running:
+            return
+        self.running = True
+        self.btn_go.configure(state="disabled")
+        threading.Thread(target=self._run_all, daemon=True).start()
+
+    # ---- أدوات مساعدة
+    def _download(self, url, dest):
+        import urllib.request
+        req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_UA})
+        tmp = dest + ".part"
+        with urllib.request.urlopen(req, timeout=40) as r, open(tmp, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            got = 0
+            last = -10
+            while True:
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+                if total:
+                    pct = int(got * 100 / total)
+                    if pct >= last + 10:
+                        last = pct
+                        self.L(f"   {pct}%  ({got // (1024 * 1024)} / {total // (1024 * 1024)} MB)")
+        os.replace(tmp, dest)
+
+    def _stream(self, cmd):
+        """يشغّل أمراً ويمرّر مخرجاته إلى السجل؛ يرجع كود الخروج."""
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+        for line in p.stdout:
+            line = line.rstrip()
+            if line:
+                self.L("   " + line[:300])
+        return p.wait()
+
+    # ---- الخطوات
+    def _step_ffmpeg(self):
+        self.L("— ffmpeg —")
+        have = tool_exists(self.app.ffmpeg.get().strip() or "ffmpeg") or tool_exists(find_tool("ffmpeg"))
+        if have and not self.v_force.get():
+            self.OK("   موجود بالفعل ✓ (فعّل «إعادة التنزيل» لتحديثه)")
+            return
+        if not IS_WIN:
+            self.ER("   على لينكس/ماك ثبّته بمدير الحزم: sudo apt install ffmpeg   أو   brew install ffmpeg")
+            return
+        import zipfile
+        d = writable_tools_dir()
+        zpath = os.path.join(tempfile.gettempdir(), "ffmpeg_dl.zip")
+        last_err = None
+        for url in FFMPEG_ZIP_URLS:
+            try:
+                self.L(f"   تنزيل من {url.split('/')[2]} ... (حجمه كبير، انتظر)")
+                self._download(url, zpath)
+                with zipfile.ZipFile(zpath) as z:
+                    names = {os.path.basename(n).lower(): n for n in z.namelist()
+                             if n.lower().endswith(("/bin/ffmpeg.exe", "/bin/ffprobe.exe"))}
+                    if "ffmpeg.exe" not in names:
+                        raise RuntimeError("لم أجد ffmpeg.exe داخل الأرشيف")
+                    for base, member in names.items():
+                        out = os.path.join(d, base)
+                        with z.open(member) as src, open(out + ".new", "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                        os.replace(out + ".new", out)
+                try:
+                    os.remove(zpath)
+                except OSError:
+                    pass
+                self.OK(f"   تم تثبيت ffmpeg و ffprobe في: {d} ✓")
+                return
+            except Exception as e:  # noqa
+                last_err = e
+                self.ER(f"   فشل ({e})؛ أجرّب مصدراً آخر...")
+        self.ER(f"   تعذّر تنزيل ffmpeg: {last_err}. تحقق من الإنترنت/البروكسي أو نزّله يدوياً من gyan.dev")
+
+    def _step_ytdlp(self):
+        self.L("— yt-dlp —")
+        if not IS_WIN:
+            if self.frozen:
+                self.ER("   في نسخة exe على لينكس/ماك ثبّته بمدير الحزم أو pip.")
+                return
+            rc = self._stream([sys.executable, "-m", "pip", "install", "-U", "--progress-bar", "off", "yt-dlp"])
+            (self.OK if rc == 0 else self.ER)("   yt-dlp " + ("جاهز ✓" if rc == 0 else "فشل التثبيت"))
+            return
+        cur = self.app.ytdlp.get().strip() or "yt-dlp"
+        if (tool_exists(cur) or tool_exists(find_tool("yt-dlp"))) and not self.v_force.get():
+            # موجود: نحاول تحديثه بنفسه (-U) بدل إعادة تنزيله
+            exe = cur if tool_exists(cur) else find_tool("yt-dlp")
+            try:
+                self.L("   موجود؛ أتحقق من وجود إصدار أحدث ...")
+                rc = self._stream([exe, "-U"])
+                (self.OK if rc == 0 else self.ER)("   انتهى التحديث ✓" if rc == 0 else "   تعذّر التحديث الذاتي؛ فعّل «إعادة التنزيل»")
+                return
+            except Exception as e:  # noqa
+                self.ER(f"   تعذّر التحديث الذاتي ({e})؛ سأنزّله من جديد")
+        try:
+            dest = os.path.join(writable_tools_dir(), "yt-dlp.exe")
+            self.L("   تنزيل أحدث yt-dlp.exe ...")
+            self._download(YTDLP_WIN_URL, dest)
+            self.OK(f"   تم تثبيت yt-dlp في: {dest} ✓")
+        except Exception as e:  # noqa
+            self.ER(f"   تعذّر تنزيل yt-dlp: {e}")
+
+    def _step_pip(self):
+        self.L("— مكتبات بايثون —")
+        if self.frozen:
+            self.ER("   نسخة exe: لا يمكن التثبيت بـ pip. المكتبات مدمجة داخل exe.")
+            return
+        force = self.v_force.get()
+        todo = [pkg for mod, pkg in PIP_LIBS if force or not has_module(mod)]
+        if not todo:
+            self.OK("   كل المكتبات موجودة ✓ (numpy, opencv, Pillow, easyocr)")
+            return
+        self.L("   سيتم تثبيت: " + ", ".join(todo) + "  (easyocr يجلب torch وهو كبير؛ قد يطول)")
+        base = [sys.executable, "-m", "pip", "install", "--progress-bar", "off"]
+        if force:
+            base.append("-U")
+        rc = self._stream(base + todo)
+        if rc != 0:
+            # قد لا يكون pip مثبتاً
+            self.L("   فشل؛ أحاول تفعيل pip ثم أعيد المحاولة ...")
+            self._stream([sys.executable, "-m", "ensurepip", "--upgrade"])
+            rc = self._stream(base + todo)
+        if rc == 0:
+            self.OK("   تم تثبيت المكتبات ✓ — أعد تشغيل البرنامج ليتعرّف عليها")
+        else:
+            self.ER("   فشل التثبيت. جرّب من CMD:  python -m pip install " + " ".join(todo))
+        self.L("   ملاحظة GPU: لتسريع OCR على كرت NVIDIA ثبّت نسخة CUDA من PyTorch من pytorch.org.")
+
+    def _step_models(self):
+        self.L("— نماذج EasyOCR —")
+        langs = [x.strip() for x in re.split(r"[,\s]+", self.langs.get()) if x.strip()] or ["en"]
+        code = ("import easyocr,sys; easyocr.Reader(%r, gpu=False, verbose=True); print('MODELS_OK')" % (langs,))
+        try:
+            if self.frozen:
+                import easyocr
+                easyocr.Reader(langs, gpu=False)
+                self.OK(f"   نماذج {', '.join(langs)} جاهزة ✓")
+                return
+            if not has_module("easyocr"):
+                self.ER("   easyocr غير مثبتة بعد؛ ثبّت المكتبات أولاً ثم أعد هذه الخطوة")
+                return
+            rc = self._stream([sys.executable, "-c", code])
+            (self.OK if rc == 0 else self.ER)(f"   نماذج {', '.join(langs)} " + ("جاهزة ✓" if rc == 0 else "فشل تحميلها"))
+        except Exception as e:  # noqa
+            self.ER(f"   تعذّر تحميل النماذج: {e}")
+
+    def _run_all(self):
+        try:
+            self.L(f"مجلد الأدوات: {writable_tools_dir()}")
+            for flag, fn in ((self.v_ffmpeg, self._step_ffmpeg), (self.v_ytdlp, self._step_ytdlp),
+                             (self.v_pip, self._step_pip), (self.v_models, self._step_models)):
+                if flag.get():
+                    try:
+                        fn()
+                    except Exception as e:  # noqa
+                        self.ER(f"   خطأ غير متوقع: {e}")
+            self.OK("انتهى. اضغط «فحص الأدوات» في النافذة الرئيسية للتأكد.")
+        finally:
+            self.q.put(("done", None))
+
+
+# ----------------------------------------------------------------------------
 # النافذة الرئيسية
 # ----------------------------------------------------------------------------
 class App(PTk):
     def __init__(self):
         super().__init__()
-        self.title("برنامج بث الفيديو عبر UDP ")
+        self.title("برنامج بث الفيديو عبر UDP  (ffmpeg + yt-dlp)")
         try:
             ico = os.path.join(resource_dir(), "app.ico")
             if os.path.isfile(ico):
@@ -6824,7 +7228,8 @@ class App(PTk):
             lbl(b, label, MUTED, 12).grid(row=r, column=0, sticky="e", padx=(8, 6), pady=3)
             ent(b, var, 40).grid(row=r, column=1, sticky="ew", pady=3)
             btn(b, "استعراض", lambda v=var: self.browse(v), "neutral", width=90).grid(row=r, column=2, padx=6)
-        btn(b, "فحص الأدوات", self.check_tools, "primary", width=110).grid(row=0, column=3, rowspan=2, padx=8)
+        btn(b, "فحص الأدوات", self.check_tools, "primary", width=130).grid(row=0, column=3, padx=8, pady=(0, 2))
+        btn(b, "تحديث / تثبيت المتطلبات", self.open_setup, "green", width=130).grid(row=1, column=3, padx=8)
         save_col = PFrame(b, fg_color="transparent")
         save_col.grid(row=0, column=4, rowspan=2, padx=(2, 8), sticky="ns")
         btn(save_col, "حفظ الإعدادات", lambda: self.save_settings(show_note=True),
@@ -6893,6 +7298,15 @@ class App(PTk):
         p = filedialog.askopenfilename(title="اختر الملف التنفيذي")
         if p:
             var.set(p)
+
+    def open_setup(self):
+        try:
+            if getattr(self, "_setup_win", None) is not None and self._setup_win.winfo_exists():
+                self._setup_win.lift()
+                return
+        except Exception:  # noqa
+            pass
+        self._setup_win = SetupDialog(self)
 
     def check_tools(self):
         lines = []
@@ -7268,12 +7682,48 @@ def run_selftest(out_path=None):
         pass
 
 
+def cli_install_tools(argv=None):
+    """وضع بلا واجهة: python udp_streamer.py --install-tools  (ينزّل ffmpeg + yt-dlp + نماذج EasyOCR).
+    يُستخدم من setup_windows.bat على جهاز جديد قبل فتح البرنامج."""
+    argv = argv or []
+    h = SimpleNamespace()
+    h.frozen = bool(getattr(sys, "frozen", False))
+    yes = SimpleNamespace(get=lambda: True)
+    h.app = SimpleNamespace(ffmpeg=SimpleNamespace(get=lambda: ""), ytdlp=SimpleNamespace(get=lambda: ""))
+    h.v_force = SimpleNamespace(get=lambda: "--force" in argv)
+    langs = "en"
+    if "--langs" in argv and argv.index("--langs") + 1 < len(argv):
+        langs = argv[argv.index("--langs") + 1]
+    h.langs = SimpleNamespace(get=lambda: langs)
+
+    def say(prefix):
+        def f(t):
+            try:
+                print(prefix + t, flush=True)
+            except Exception:  # noqa
+                pass
+        return f
+    h.L, h.OK, h.ER = say(""), say("[OK] "), say("[!] ")
+    h._download = lambda url, dest: SetupDialog._download(h, url, dest)
+    h._stream = lambda cmd: SetupDialog._stream(h, cmd)
+    print("tools dir:", writable_tools_dir(), flush=True)
+    for fn in (SetupDialog._step_ffmpeg, SetupDialog._step_ytdlp, SetupDialog._step_models):
+        try:
+            fn(h)
+        except Exception as e:  # noqa
+            print("[!] error:", e, flush=True)
+    print("done.", flush=True)
+
+
 def main():
     # في نسخة exe بدون نافذة كونسول قد يكون stdout/stderr = None؛ نمنع أخطاء الطباعة
     if sys.stdout is None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    if "--install-tools" in sys.argv:
+        cli_install_tools(sys.argv)
+        return
     if "--selftest" in sys.argv:
         i = sys.argv.index("--selftest")
         out = sys.argv[i + 1] if len(sys.argv) > i + 1 else None
