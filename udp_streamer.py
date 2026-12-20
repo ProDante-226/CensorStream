@@ -4,7 +4,7 @@
 برنامج بث الفيديو عبر UDP (ffmpeg + yt-dlp) - واجهة tkinter عادية سريعة (سوداء)
 
 أربع صفحات، وفي كل صفحة يمكنك إضافة أي عدد من القنوات/الروابط/القوائم من القائمة المنسدلة:
-  1) بث الشاشة (gdigrab على ويندوز / x11grab على لينكس)
+  1) بث الشاشة (gdigrab على ويندوز / x11grab على لينكس، أو التقاط نافذة محددة فقط على ويندوز عبر PrintWindow مع دعم النوافذ المصغّرة)
   2) بث رابط (يوتيوب وغيره عبر yt-dlp، أو أي رابط HLS/RTMP/HTTP مباشرة)
   3) قائمة تشغيل متتابعة من ملفات الفيديو
   4) تشويش قناة: قراءة كرت التقاط HDMI-USB أو ملف فيديو عبر OpenCV + EasyOCR لتمويه النصوص المحددة
@@ -1195,6 +1195,740 @@ def _win_timer(on):
         fn(1)
     except Exception:  # noqa
         pass
+
+
+def _win_enum_windows():
+    """يرجع قائمة نوافذ سطح المكتب الظاهرة على ويندوز: dict فيها
+    hwnd/title/w/h/minimized (تُستبعد نوافذ هذا البرنامج والنوافذ المخفية/البلا عنوان)."""
+    if not IS_WIN:
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    u = ctypes.windll.user32
+    u.IsWindowVisible.argtypes = [wintypes.HWND]
+    u.IsWindowVisible.restype = wintypes.BOOL
+    u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    u.GetWindowTextLengthW.restype = ctypes.c_int
+    u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u.GetWindowTextW.restype = ctypes.c_int
+    u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    u.GetWindowRect.restype = wintypes.BOOL
+    u.IsIconic.argtypes = [wintypes.HWND]
+    u.IsIconic.restype = wintypes.BOOL
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    u.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
+    u.EnumWindows.restype = wintypes.BOOL
+
+    dwm = None
+    try:
+        dwm = ctypes.windll.dwmapi
+        dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD,
+                                              ctypes.c_void_p, wintypes.DWORD]
+        dwm.DwmGetWindowAttribute.restype = ctypes.c_long
+    except Exception:  # noqa
+        dwm = None
+
+    out = []
+    self_pid = os.getpid()
+
+    def _cb(hwnd, _lparam):
+        try:
+            if not u.IsWindowVisible(hwnd):
+                return True
+            n = int(u.GetWindowTextLengthW(hwnd))
+            if n <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            u.GetWindowTextW(hwnd, buf, n + 1)
+            title = (buf.value or "").strip()
+            if not title:
+                return True
+            pid = wintypes.DWORD(0)
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == self_pid:
+                return True
+            if dwm is not None:
+                cloaked = wintypes.DWORD(0)
+                try:
+                    if dwm.DwmGetWindowAttribute(hwnd, 14, ctypes.addressof(cloaked),
+                                                 ctypes.sizeof(cloaked)) == 0 and cloaked.value:
+                        return True
+                except Exception:  # noqa
+                    pass
+            rect = wintypes.RECT()
+            if not u.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return True
+            w = int(rect.right - rect.left)
+            h = int(rect.bottom - rect.top)
+            minimized = bool(u.IsIconic(hwnd))
+            if not minimized and (w <= 1 or h <= 1):
+                return True
+            out.append({"hwnd": int(hwnd), "title": title, "w": max(0, w), "h": max(0, h),
+                        "minimized": minimized})
+        except Exception:  # noqa
+            pass
+        return True
+
+    cb = enum_proc(_cb)
+    try:
+        u.EnumWindows(cb, 0)
+    except Exception:  # noqa
+        pass
+    return out
+
+
+def resolve_window(ref_hwnd, title):
+    """يحدد نافذة الالتقاط: يفضّل HWND المحفوظ إن بقي صالحاً، وإلا يبحث بالعنوان.
+    يرجع dict النافذة أو يرفع ValueError برسالة عربية واضحة."""
+    if not IS_WIN:
+        raise ValueError("التقاط نافذة محددة مدعوم على ويندوز فقط حالياً")
+    wins = _win_enum_windows()
+    hwnd = 0
+    try:
+        hwnd = int(str(ref_hwnd or "").strip())
+    except (TypeError, ValueError):
+        hwnd = 0
+    if hwnd:
+        for w in wins:
+            if w["hwnd"] == hwnd:
+                return w
+    t = str(title or "").strip()
+    if t:
+        exact = [w for w in wins if w["title"].strip() == t]
+        if exact:
+            return exact[0]
+        low = t.lower()
+        ci = [w for w in wins if w["title"].strip().lower() == low]
+        if ci:
+            return ci[0]
+    raise ValueError("لم أجد النافذة المحددة. ربما أُغلقت أو تغيّر عنوانها؛\n"
+                     "اضغط «اختيار نافذة...» واخترها من جديد.")
+
+
+def window_is_minimized(hwnd):
+    if not IS_WIN:
+        return False
+    import ctypes
+    from ctypes import wintypes
+    try:
+        u = ctypes.windll.user32
+        u.IsIconic.argtypes = [wintypes.HWND]
+        u.IsIconic.restype = wintypes.BOOL
+        return bool(u.IsIconic(int(hwnd)))
+    except Exception:  # noqa
+        return False
+
+
+_WIN_PARK_NATIVE = None
+
+
+def _win_park_native():
+    """تهيئة دوال Win32 الخاصة بالإيواء مرة واحدة ومشتركة بين كل نسخ _WindowParker."""
+    global _WIN_PARK_NATIVE
+    if _WIN_PARK_NATIVE is not None:
+        return _WIN_PARK_NATIVE
+    import ctypes
+    from ctypes import wintypes as wt
+
+    u = ctypes.windll.user32
+    k = ctypes.windll.kernel32
+
+    class WINDOWPLACEMENT(ctypes.Structure):
+        _fields_ = [("length", wt.UINT), ("flags", wt.UINT), ("showCmd", wt.UINT),
+                    ("ptMinPosition", wt.POINT), ("ptMaxPosition", wt.POINT),
+                    ("rcNormalPosition", wt.RECT)]
+
+    u.GetWindowPlacement.argtypes = [wt.HWND, ctypes.POINTER(WINDOWPLACEMENT)]
+    u.GetWindowPlacement.restype = wt.BOOL
+    u.SetWindowPlacement.argtypes = [wt.HWND, ctypes.POINTER(WINDOWPLACEMENT)]
+    u.SetWindowPlacement.restype = wt.BOOL
+    u.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+    u.ShowWindow.restype = wt.BOOL
+    u.IsIconic.argtypes = [wt.HWND]
+    u.IsIconic.restype = wt.BOOL
+    u.IsWindow.argtypes = [wt.HWND]
+    u.IsWindow.restype = wt.BOOL
+    u.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+    u.GetWindowRect.restype = wt.BOOL
+    u.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_int, wt.UINT]
+    u.SetWindowPos.restype = wt.BOOL
+    u.GetForegroundWindow.argtypes = []
+    u.GetForegroundWindow.restype = wt.HWND
+    u.SetForegroundWindow.argtypes = [wt.HWND]
+    u.SetForegroundWindow.restype = wt.BOOL
+    u.BringWindowToTop.argtypes = [wt.HWND]
+    u.BringWindowToTop.restype = wt.BOOL
+    u.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    u.GetWindowThreadProcessId.restype = wt.DWORD
+    u.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+    u.AttachThreadInput.restype = wt.BOOL
+    u.GetSystemMetrics.argtypes = [ctypes.c_int]
+    u.GetSystemMetrics.restype = ctypes.c_int
+    u.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+    u.GetWindowLongW.restype = ctypes.c_long
+    k.GetCurrentThreadId.argtypes = []
+    k.GetCurrentThreadId.restype = wt.DWORD
+
+    meproc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HMONITOR, wt.HDC, ctypes.POINTER(wt.RECT), wt.LPARAM)
+    u.EnumDisplayMonitors.argtypes = [wt.HDC, ctypes.POINTER(wt.RECT), meproc, wt.LPARAM]
+    u.EnumDisplayMonitors.restype = wt.BOOL
+
+    _WIN_PARK_NATIVE = (ctypes, wt, u, k, WINDOWPLACEMENT, meproc)
+    return _WIN_PARK_NATIVE
+
+
+class _WindowParker:
+    """يجعل التقاط النافذة المصغّرة حياً (Chrome / VLC / أي برنامج) عبر «إيوائها» مؤقتاً.
+
+    البرامج المعتمدة على GPU تتوقف عن الرسم عند تصغير النافذة أو إخفائها أو تغطيتها
+    بالكامل، فلا يجد PrintWindow صورة متجددة. لذلك نحفظ حالة النافذة الأصلية،
+    نستعيدها ونفعّلها لحظياً، ثم ننقلها خلف الحافة اليمنى لأبعد شاشة مع إبقاء شريحة
+    2px ظاهرة وفوق كل النوافذ حتى يستمر البرنامج بالرسم فعلياً. عند إيقاف البث
+    (أو إذا أعاد المستخدم النافذة/حرّكها بنفسه) تُستعاد حالتها الأصلية: مصغّرة،
+    وموضعها وحجمها الأصليان، وعدم بقائها فوق النوافذ إن لم تكن كذلك أصلاً.
+    ولإظهار النافذة أثناء البث يكفي الضغط على زرها في شريط المهام (يُصغّرها
+    النظام للحظة فنعيدها إلى الشاشة في مكانها الأصلي دون إعادة إيوائها)."""
+
+    SLIVER = 2
+    _WAKE_HOLD = 0.30      # ثوانٍ تبقى فيها النافذة ظاهرة/مفعّلة قبل نقلها للحافة
+    _PARK_HOLD = 0.25      # ثوانٍ تبقى عند الحافة قبل إعادة المقدمة للنافذة السابقة
+    _RETRY_EVERY = 2.0
+    _MOVE_TOL = 16
+
+    _HWND_TOPMOST = -1
+    _HWND_NOTOPMOST = -2
+    _SWP_NOSIZE = 0x0001
+    _SWP_NOMOVE = 0x0002
+    _SWP_NOACTIVATE = 0x0010
+    _GWL_EXSTYLE = -20
+    _WS_EX_TOPMOST = 0x00000008
+    _SW_SHOWNORMAL = 1
+    _SW_SHOWMINIMIZED = 2
+    _SW_SHOWMAXIMIZED = 3
+    _WPF_RESTORETOMAXIMIZED = 0x0002
+
+    def __init__(self):
+        self.ok = False
+        self._ct = None
+        self._wt = None
+        self._u = None
+        self._k = None
+        self._WP = None
+        self._MONITORENUMPROC = None
+        self._active = False
+        self._hwnd = 0
+        self._place = None
+        self._orig_topmost = False
+        self._park_rect = None
+        self._prev_fg = 0
+        self._last_try = 0.0
+        if not IS_WIN:
+            return
+        try:
+            info = _win_park_native()
+            if not info:
+                return
+            self._ct, self._wt, self._u, self._k, self._WP, self._MONITORENUMPROC = info
+            self.ok = True
+        except Exception:  # noqa
+            self.ok = False
+
+    @property
+    def active(self):
+        return self._active
+
+    def _rect(self, hwnd):
+        r = self._wt.RECT()
+        if not self._u.GetWindowRect(int(hwnd), self._ct.byref(r)):
+            return None
+        return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+
+    def _get_placement(self, hwnd):
+        wp = self._WP()
+        wp.length = self._ct.sizeof(self._WP)
+        if not self._u.GetWindowPlacement(int(hwnd), self._ct.byref(wp)):
+            return None
+        return wp
+
+    def _make_placement(self, src, show_cmd):
+        wp = self._WP()
+        wp.length = self._ct.sizeof(self._WP)
+        wp.flags = 0
+        wp.showCmd = show_cmd
+        wp.ptMinPosition = src.ptMinPosition
+        wp.ptMaxPosition = src.ptMaxPosition
+        wp.rcNormalPosition = src.rcNormalPosition
+        return wp
+
+    def _force_fg(self, hwnd):
+        """تفعيل نافذة (مع تجاوز قيد Windows على SetForegroundWindow عبر AttachThreadInput)."""
+        try:
+            u = self._u
+            hwnd = int(hwnd)
+            if int(u.GetForegroundWindow() or 0) == hwnd:
+                return True
+            cur = int(self._k.GetCurrentThreadId())
+            tids = set()
+            fg = int(u.GetForegroundWindow() or 0)
+            if fg:
+                t = int(u.GetWindowThreadProcessId(fg, None) or 0)
+                if t:
+                    tids.add(t)
+            t = int(u.GetWindowThreadProcessId(hwnd, None) or 0)
+            if t:
+                tids.add(t)
+            tids.discard(cur)
+            attached = []
+            for t in tids:
+                try:
+                    if u.AttachThreadInput(cur, t, True):
+                        attached.append(t)
+                except Exception:  # noqa
+                    pass
+            try:
+                u.BringWindowToTop(hwnd)
+                u.SetForegroundWindow(hwnd)
+            finally:
+                for t in attached:
+                    try:
+                        u.AttachThreadInput(cur, t, False)
+                    except Exception:  # noqa
+                        pass
+            return int(u.GetForegroundWindow() or 0) == hwnd
+        except Exception:  # noqa
+            return False
+
+    def _park_xy(self):
+        """إحداثيات الإيواء: الحافة اليمنى لأبعد شاشة (خارج كل الشاشات) + شريحة ظاهرة."""
+        rects = []
+        try:
+            def _cb(hmon, hdc, lprc, lparam):
+                try:
+                    r = lprc.contents
+                    rects.append((int(r.left), int(r.top), int(r.right), int(r.bottom)))
+                except Exception:  # noqa
+                    pass
+                return True
+
+            cb = self._MONITORENUMPROC(_cb)
+            self._u.EnumDisplayMonitors(None, None, cb, 0)
+        except Exception:  # noqa
+            rects = []
+        if rects:
+            _l, t, r, b = max(rects, key=lambda q: (q[2], q[3] - q[1]))
+            y = t + 20 if (b - t) > 40 else t + 1
+            return r - self.SLIVER, y
+        sw = int(self._u.GetSystemMetrics(0))
+        return sw - self.SLIVER, 20
+
+    def _do_park(self, hwnd, place):
+        u = self._u
+        try:
+            fg = int(u.GetForegroundWindow() or 0)
+            self._prev_fg = fg if (fg and fg != hwnd) else 0
+
+            # 1) استعادة النافذة لحجمها/موضعها قبل التصغير (عادية أو معظّمة)
+            show_cmd = (self._SW_SHOWMAXIMIZED if (int(place.flags) & self._WPF_RESTORETOMAXIMIZED)
+                        else self._SW_SHOWNORMAL)
+            wake = self._make_placement(place, show_cmd)
+            if not u.SetWindowPlacement(hwnd, self._ct.byref(wake)):
+                u.ShowWindow(hwnd, 9)  # SW_RESTORE
+            time.sleep(0.05)
+            if u.IsIconic(hwnd):
+                u.ShowWindow(hwnd, 9)
+                time.sleep(0.05)
+
+            # 2) تفعيلها لحظة لتستأنف البرامج المعتمدة على الرؤية/التفعيل الرسم
+            self._force_fg(hwnd)
+            time.sleep(self._WAKE_HOLD)
+
+            # 3) نقلها خلف الحافة اليمنى مع إبقاء شريحة ظاهرة وفوق كل النوافذ
+            px, py = self._park_xy()
+            ok = bool(u.SetWindowPos(hwnd, self._HWND_TOPMOST, px, py, 0, 0,
+                                     self._SWP_NOSIZE | self._SWP_NOACTIVATE))
+            if not ok:
+                ok = bool(u.SetWindowPos(hwnd, self._HWND_TOPMOST, px, py, 0, 0,
+                                         self._SWP_NOSIZE))
+            if not ok:
+                # فشل النقل: أعِد النافذة لحالتها الأصلية (مصغّرة) بدل تركها ظاهرة
+                if place is not None:
+                    try:
+                        u.SetWindowPlacement(hwnd, self._ct.byref(place))
+                    except Exception:  # noqa
+                        pass
+                self._park_rect = None
+            else:
+                r = self._rect(hwnd)
+                if r is not None:
+                    self._park_rect = r
+                time.sleep(self._PARK_HOLD)
+
+            # 4) إعادة المقدمة إلى النافذة التي كانت مفعّلة قبل الإيواء
+            pf = self._prev_fg
+            if pf and pf != hwnd and u.IsWindow(pf) and int(u.GetForegroundWindow() or 0) == hwnd:
+                try:
+                    if not u.SetForegroundWindow(pf):
+                        self._force_fg(pf)
+                except Exception:  # noqa
+                    pass
+            return ok
+        except Exception:  # noqa
+            return False
+
+    def _unpark_to_screen(self, hwnd, place, orig_topmost, activate=True):
+        """إخراج النافذة من الإيواء إلى الشاشة في مكانها الأصلي (غير مصغّرة)."""
+        self._active = False
+        self._place = None
+        self._park_rect = None
+        self._orig_topmost = False
+        self._prev_fg = 0
+        self._last_try = 0.0
+        try:
+            u = self._u
+            if not u.IsWindow(hwnd):
+                return False
+            if not orig_topmost:
+                u.SetWindowPos(hwnd, self._HWND_NOTOPMOST, 0, 0, 0, 0,
+                               self._SWP_NOMOVE | self._SWP_NOSIZE | self._SWP_NOACTIVATE)
+            ok = False
+            if place is not None:
+                show_cmd = (self._SW_SHOWMAXIMIZED
+                            if (int(place.flags) & self._WPF_RESTORETOMAXIMIZED)
+                            else self._SW_SHOWNORMAL)
+                wp = self._make_placement(place, show_cmd)
+                ok = bool(u.SetWindowPlacement(hwnd, self._ct.byref(wp)))
+            if not ok:
+                u.ShowWindow(hwnd, 9)  # SW_RESTORE
+            if activate:
+                self._force_fg(hwnd)
+            return True
+        except Exception:  # noqa
+            return False
+
+    def sync(self, hwnd):
+        """يتحقق من حالة النافذة ويؤويها إن كانت مصغّرة.
+
+        يرجع: None (لا تغيير) أو 'parked' أو 'restored' أو 'reclaimed' أو 'failed'."""
+        if not self.ok:
+            return None
+        hwnd = int(hwnd)
+        u = self._u
+        try:
+            if not u.IsWindow(hwnd):
+                return None
+            if self._active and self._hwnd == hwnd:
+                if u.IsIconic(hwnd):
+                    # غالباً ضغط المستخدم زر النافذة في شريط المهام ليُظهرها (النافذة
+                    # المؤواة غير مصغّرة، فالضغط عليها يصغّرها). نُعيدها للشاشة بدل إيواء مجدد.
+                    self._unpark_to_screen(hwnd, self._place, self._orig_topmost, activate=True)
+                    return "restored"
+                r = self._rect(hwnd)
+                if r is None:
+                    return None
+                pr = self._park_rect
+                if pr is not None and any(abs(r[i] - pr[i]) > self._MOVE_TOL for i in range(4)):
+                    # أعاد المستخدم النافذة أو حرّكها/غيّر حجمها: نتخلى عن الإيواء ونتركها له
+                    if not self._orig_topmost:
+                        try:
+                            u.SetWindowPos(hwnd, self._HWND_NOTOPMOST, 0, 0, 0, 0,
+                                           self._SWP_NOMOVE | self._SWP_NOSIZE | self._SWP_NOACTIVATE)
+                        except Exception:  # noqa
+                            pass
+                    self._active = False
+                    self._place = None
+                    self._park_rect = None
+                    self._orig_topmost = False
+                    self._prev_fg = 0
+                    return "reclaimed"
+                return None
+
+            # غير مؤواة: لا نتدخل إلا إذا كانت مصغّرة
+            if not u.IsIconic(hwnd):
+                return None
+            now = time.monotonic()
+            if now - self._last_try < self._RETRY_EVERY:
+                return None
+            self._last_try = now
+            place = self._get_placement(hwnd)
+            if place is None:
+                return "failed"
+            try:
+                ex = int(u.GetWindowLongW(hwnd, self._GWL_EXSTYLE))
+                orig_topmost = bool(ex & self._WS_EX_TOPMOST)
+            except Exception:  # noqa
+                orig_topmost = False
+            if not self._do_park(hwnd, place):
+                return "failed"
+            self._hwnd = hwnd
+            self._place = place
+            self._orig_topmost = orig_topmost
+            self._active = True
+            self._last_try = 0.0
+            return "parked"
+        except Exception:  # noqa
+            return None
+
+    def restore(self, hwnd=None):
+        """إعادة النافذة المؤواة إلى حالتها الأصلية (تصغير/موضع/عدم TOPMOST)."""
+        if not self.ok or not self._active:
+            return False
+        h = int(hwnd or self._hwnd)
+        place = self._place
+        orig_topmost = self._orig_topmost
+        self._active = False
+        self._place = None
+        self._park_rect = None
+        self._orig_topmost = False
+        self._prev_fg = 0
+        self._last_try = 0.0
+        try:
+            u = self._u
+            if not u.IsWindow(h):
+                return False
+            if not orig_topmost:
+                u.SetWindowPos(h, self._HWND_NOTOPMOST, 0, 0, 0, 0,
+                               self._SWP_NOMOVE | self._SWP_NOSIZE | self._SWP_NOACTIVATE)
+            ok = False
+            if place is not None:
+                ok = bool(u.SetWindowPlacement(h, self._ct.byref(place)))
+            if not ok:
+                if place is not None:
+                    r = place.rcNormalPosition
+                    u.SetWindowPos(h, self._HWND_TOPMOST if orig_topmost else self._HWND_NOTOPMOST,
+                                   int(r.left), int(r.top),
+                                   int(r.right - r.left), int(r.bottom - r.top),
+                                   self._SWP_NOACTIVATE)
+                u.ShowWindow(h, 6)  # SW_MINIMIZE
+            elif place is not None and int(place.showCmd) == self._SW_SHOWMINIMIZED and not u.IsIconic(h):
+                u.ShowWindow(h, 6)
+            return True
+        except Exception:  # noqa
+            return False
+
+
+class _WinPrintCapture:
+    """يلتقط محتوى نافذة ويندوز عبر PrintWindow مع PW_RENDERFULLCONTENT.
+
+    يجلب الصورة من DWM مباشرة فيعمل مع النوافذ المعجّلة بالـ GPU (Chrome / VLC / Electron)
+    وحتى لو كانت النافذة خلف نوافذ أخرى، بخلاف gdigrab الذي يعتمد على GDI فيخرج أسود/أبيض.
+    الحجم النهائي ثابت (زوجي)؛ إن غُيّر حجم النافذة لاحقاً تُكبَّر/تُصغَّر الصورة إليه تلقائياً."""
+
+    _FLAG = 3  # PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2)
+    _SRCCOPY = 0x00CC0020
+
+    def __init__(self, hwnd):
+        import ctypes
+        from ctypes import wintypes as wt
+
+        self._ct = ctypes
+        self._wt = wt
+        u = ctypes.windll.user32
+        g = ctypes.windll.gdi32
+
+        u.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+        u.GetClientRect.restype = wt.BOOL
+        u.IsWindow.argtypes = [wt.HWND]
+        u.IsWindow.restype = wt.BOOL
+        u.GetDC.argtypes = [wt.HWND]
+        u.GetDC.restype = wt.HDC
+        u.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+        u.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
+        u.PrintWindow.restype = wt.BOOL
+        self._has_hung = False
+        try:
+            u.IsHungAppWindow.argtypes = [wt.HWND]
+            u.IsHungAppWindow.restype = wt.BOOL
+            self._has_hung = True
+        except Exception:  # noqa
+            pass
+        g.CreateCompatibleDC.argtypes = [wt.HDC]
+        g.CreateCompatibleDC.restype = wt.HDC
+        g.CreateCompatibleBitmap.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int]
+        g.CreateCompatibleBitmap.restype = wt.HBITMAP
+        g.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+        g.SelectObject.restype = wt.HGDIOBJ
+        g.DeleteObject.argtypes = [wt.HGDIOBJ]
+        g.DeleteObject.restype = wt.BOOL
+        g.DeleteDC.argtypes = [wt.HDC]
+        g.DeleteDC.restype = wt.BOOL
+        g.SetStretchBltMode.argtypes = [wt.HDC, ctypes.c_int]
+        g.SetStretchBltMode.restype = ctypes.c_int
+        g.StretchBlt.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                 wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.DWORD]
+        g.StretchBlt.restype = wt.BOOL
+        g.GetDIBits.argtypes = [wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT, ctypes.c_void_p,
+                                ctypes.c_void_p, wt.UINT]
+        g.GetDIBits.restype = ctypes.c_int
+
+        class _BMIH(ctypes.Structure):
+            _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG),
+                        ("biPlanes", wt.WORD), ("biBitCount", wt.WORD), ("biCompression", wt.DWORD),
+                        ("biSizeImage", wt.DWORD), ("biXPelsPerMeter", wt.LONG),
+                        ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD),
+                        ("biClrImportant", wt.DWORD)]
+
+        class _BI(ctypes.Structure):
+            _fields_ = [("bmiHeader", _BMIH), ("bmiColors", wt.DWORD * 3)]
+
+        self._u, self._g = u, g
+        self.hwnd = int(hwnd)
+        self.last_error = ""
+        self._ref_dc = None
+        self._src_dc = None
+        self._out_dc = None
+        self._src_bmp = None
+        self._out_bmp = None
+        self._src_old = None
+        self._out_old = None
+        self._cur_w = self._cur_h = 0
+        self._w = self._h = 0
+        self._buf = None
+        self.view = None
+        self._bi = _BI()
+        self._bi.bmiHeader.biSize = ctypes.sizeof(_BMIH)
+        self._bi.bmiHeader.biPlanes = 1
+        self._bi.bmiHeader.biBitCount = 32
+        self._bi.bmiHeader.biCompression = 0
+        self._init_dims()
+
+    def _init_dims(self):
+        r = self._wt.RECT()
+        if not self._u.GetClientRect(self.hwnd, self._ct.byref(r)):
+            self.last_error = "تعذر قراءة حجم النافذة"
+            return False
+        w, h = int(r.right - r.left), int(r.bottom - r.top)
+        w -= w % 2
+        h -= h % 2
+        if w < 2 or h < 2:
+            self.last_error = "النافذة مصغّرة أو حجمها غير صالح"
+            return False
+        self._ref_dc = self._u.GetDC(None)
+        if not self._ref_dc:
+            self.last_error = "GetDC فشل"
+            return False
+        self._src_dc = self._g.CreateCompatibleDC(self._ref_dc)
+        self._out_dc = self._g.CreateCompatibleDC(self._ref_dc)
+        self._out_bmp = self._g.CreateCompatibleBitmap(self._ref_dc, w, h)
+        if not (self._src_dc and self._out_dc and self._out_bmp):
+            self.last_error = "تعذر إنشاء ذاكرة الالتقاط"
+            return False
+        self._out_old = self._g.SelectObject(self._out_dc, self._out_bmp)
+        self._w, self._h = w, h
+        self._buf = self._ct.create_string_buffer(w * h * 4)
+        self.view = memoryview(self._buf)
+        self._bi.bmiHeader.biWidth = w
+        self._bi.bmiHeader.biHeight = -h
+        return True
+
+    def _set_src(self, w, h):
+        if self._src_bmp is not None:
+            try:
+                self._g.SelectObject(self._src_dc, self._src_old)
+                self._g.DeleteObject(self._src_bmp)
+            except Exception:  # noqa
+                pass
+            self._src_bmp = None
+        bmp = self._g.CreateCompatibleBitmap(self._ref_dc, w, h)
+        if not bmp:
+            self.last_error = "تعذر حجز صورة النافذة"
+            return False
+        self._src_bmp = bmp
+        self._src_old = self._g.SelectObject(self._src_dc, bmp)
+        self._cur_w, self._cur_h = w, h
+        return True
+
+    @property
+    def size(self):
+        return self._w, self._h
+
+    def alive(self):
+        try:
+            return bool(self._u.IsWindow(self.hwnd))
+        except Exception:  # noqa
+            return False
+
+    def grab(self):
+        """يلتقط إطاراً جديداً في self.view (BGRA). يرجع False لو كانت النافذة مغلقة/مصغّرة/لا تستجيب."""
+        if not self._w and not self._init_dims():
+            return False
+        if not self.alive():
+            self.last_error = "النافذة أُغلقت"
+            return False
+        if self._has_hung:
+            try:
+                if self._u.IsHungAppWindow(self.hwnd):
+                    self.last_error = "النافذة لا تستجيب حالياً"
+                    return False
+            except Exception:  # noqa
+                pass
+        r = self._wt.RECT()
+        if not self._u.GetClientRect(self.hwnd, self._ct.byref(r)):
+            self.last_error = "تعذر قراءة حجم النافذة"
+            return False
+        cw, ch = int(r.right - r.left), int(r.bottom - r.top)
+        cw -= cw % 2
+        ch -= ch % 2
+        if cw < 2 or ch < 2:
+            self.last_error = "النافذة مصغّرة/غير مرئية"
+            return False
+        if cw != self._cur_w or ch != self._cur_h:
+            if not self._set_src(cw, ch):
+                return False
+        if not self._u.PrintWindow(self.hwnd, self._src_dc, self._FLAG):
+            self.last_error = "PrintWindow رفض التقاط النافذة"
+            return False
+        if cw == self._w and ch == self._h:
+            hdc, hbmp = self._src_dc, self._src_bmp
+        else:
+            # تغيّر حجم النافذة بعد بدء البث: نملأ الإطار بحجم البث الثابت
+            try:
+                self._g.SetStretchBltMode(self._out_dc, 3)  # COLORONCOLOR
+            except Exception:  # noqa
+                pass
+            if not self._g.StretchBlt(self._out_dc, 0, 0, self._w, self._h,
+                                      self._src_dc, 0, 0, cw, ch, self._SRCCOPY):
+                self.last_error = "تعذر تحجيم صورة النافذة"
+                return False
+            hdc, hbmp = self._out_dc, self._out_bmp
+        lines = self._g.GetDIBits(hdc, hbmp, 0, self._h,
+                                  self._ct.addressof(self._buf),
+                                  self._ct.addressof(self._bi), 0)
+        if not lines:
+            self.last_error = "تعذر تحويل صورة النافذة"
+            return False
+        return True
+
+    def close(self):
+        try:
+            if self._src_bmp is not None:
+                self._g.SelectObject(self._src_dc, self._src_old)
+                self._g.DeleteObject(self._src_bmp)
+        except Exception:  # noqa
+            pass
+        try:
+            if self._out_bmp is not None:
+                self._g.SelectObject(self._out_dc, self._out_old)
+                self._g.DeleteObject(self._out_bmp)
+        except Exception:  # noqa
+            pass
+        try:
+            if self._src_dc:
+                self._g.DeleteDC(self._src_dc)
+            if self._out_dc:
+                self._g.DeleteDC(self._out_dc)
+            if self._ref_dc:
+                self._u.ReleaseDC(None, self._ref_dc)
+        except Exception:  # noqa
+            pass
+        self._src_bmp = self._out_bmp = None
+        self._src_dc = self._out_dc = self._ref_dc = None
+        self._buf = None
+        self.view = None
+        self._cur_w = self._cur_h = 0
 
 
 class _FrameGrabber(threading.Thread):
@@ -2486,6 +3220,156 @@ class BaseTab(PFrame):
 # ----------------------------------------------------------------------------
 # قناة شاشة
 # ----------------------------------------------------------------------------
+class WindowPickerDialog(PToplevel):
+    """نافذة اختيار نافذة سطح مكتب معيّنة لبث الشاشة (بدلاً من الشاشة كاملة)."""
+
+    def __init__(self, tab):
+        super().__init__(tab.winfo_toplevel())
+        self.withdraw()
+        self.tab = tab
+        self.result = None
+        self._wins = []
+        self._filtered = []
+        self.configure(fg_color=BG)
+        self.title("اختيار نافذة للبث")
+        try:
+            self.transient(tab.winfo_toplevel())
+        except Exception:  # noqa
+            pass
+        self._win_w = 780
+        self._win_h = 480
+        self.minsize(560, 360)
+
+        top = Card(self, "النافذة المطلوب بثّها")
+        top.pack(fill="x", padx=12, pady=(10, 4))
+        b = top.body
+        lbl(b, "اختر أي نافذة ظاهرة (متصفح، مشغّل وسائط، أي برنامج...) حتى لو كانت خلف نوافذ أخرى. "
+               "يُبَث محتوى النافذة فقط دون بقية الشاشة، والنوافذ المصغّرة تُستعاد تلقائياً عند بدء البث.",
+            MUTED, 11, wraplength=720).pack(anchor="w", padx=8, pady=(2, 4))
+
+        r = PFrame(b, fg_color="transparent")
+        r.pack(fill="x", padx=8, pady=(2, 4))
+        lbl(r, "بحث:", MUTED, 12).pack(side="left", padx=(0, 4))
+        self.q_var = tk.StringVar()
+        ent(r, self.q_var, 30).pack(side="left")
+        btn(r, "تحديث القائمة", self.refresh, "neutral", width=120).pack(side="right")
+
+        lf = PFrame(self, fg_color=CARD, border_color=BORDER, border_width=1, corner_radius=12)
+        lf.pack(fill="both", expand=True, padx=12, pady=4)
+        self.lb = tk.Listbox(lf, height=10, selectmode="browse", activestyle="none",
+                             bg="#050507", fg=TEXT, selectbackground=ACCENT,
+                             selectforeground="#ffffff", bd=0, highlightthickness=0,
+                             relief="flat", exportselection=False,
+                             font=font(12))
+        sb = PScrollbar(lf, command=self.lb.yview, width=12)
+        self.lb.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y", padx=(0, 3), pady=8)
+        self.lb.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
+        self.lb.bind("<<ListboxSelect>>", lambda e: self._update_sel())
+        self.lb.bind("<Double-Button-1>", lambda e: self._choose())
+        self.lb.bind("<Return>", lambda e: self._choose())
+
+        self.sel_var = tk.StringVar(value="")
+        lbl(self, textvariable=self.sel_var, color=MUTED, size=11, anchor="w",
+            wraplength=740).pack(fill="x", padx=16, pady=(0, 4))
+
+        bar = PFrame(self, fg_color="transparent")
+        bar.pack(fill="x", padx=12, pady=(0, 10))
+        btn(bar, "اختيار هذه النافذة", self._choose, "green", width=160, height=34).pack(side="left")
+        btn(bar, "إلغاء", self._cancel, "neutral", width=90, height=34).pack(side="left", padx=8)
+
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.bind("<Escape>", lambda e: self._cancel())
+        self.q_var.trace_add("write", lambda *a: self._fill(None))
+        self.refresh(select_hwnd=tab.win_hwnd.get())
+        self.show()
+        self.after(150, self._grab)
+        self.wait_window(self)
+
+    def show(self):
+        root = self.tab.winfo_toplevel()
+        try:
+            self.update_idletasks()
+            w, h = sc(self._win_w), sc(self._win_h)
+            x = root.winfo_rootx() + max(0, (root.winfo_width() - w) // 2)
+            y = root.winfo_rooty() + max(0, (root.winfo_height() - h) // 3)
+            self.geometry(f"{self._win_w}x{self._win_h}+{x}+{y}")
+            self.deiconify()
+            self.lift()
+            self.focus_force()
+        except Exception:  # noqa
+            pass
+
+    def _grab(self):
+        try:
+            self.grab_set()
+            self.focus_force()
+            self.lb.focus_set()
+        except tk.TclError:
+            pass
+
+    def _cancel(self):
+        self.result = None
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+    def refresh(self, select_hwnd=None):
+        self._wins = _win_enum_windows()
+        self._fill(select_hwnd)
+
+    def _fill(self, select_hwnd=None):
+        q = self.q_var.get().strip().lower()
+        self._filtered = [w for w in self._wins
+                          if not q or q in w["title"].lower() or q in str(w["hwnd"])]
+        self.lb.delete(0, "end")
+        sel_idx = None
+        if not self._filtered:
+            self.lb.insert("end", "   (لا توجد نوافذ مطابقة — اضغط «تحديث القائمة»)")
+        for i, w in enumerate(self._filtered):
+            mark = "   [مصغّرة — ستُستعاد عند البث]" if w["minimized"] else ""
+            self.lb.insert("end", f"  {w['title']}    ({w['w']}×{w['h']}){mark}   #{w['hwnd']}")
+            if select_hwnd not in (None, "") and str(w["hwnd"]) == str(select_hwnd):
+                sel_idx = i
+        if sel_idx is None and self._filtered:
+            sel_idx = 0
+        if sel_idx is not None:
+            self.lb.selection_clear(0, "end")
+            self.lb.selection_set(sel_idx)
+            self.lb.activate(sel_idx)
+            self.lb.see(sel_idx)
+            self._update_sel()
+        else:
+            self.sel_var.set("" if self._wins else "لا توجد نوافذ ظاهرة حالياً.")
+
+    def _update_sel(self):
+        cur = self.lb.curselection()
+        if not cur or not self._filtered:
+            self.sel_var.set("")
+            return
+        i = int(cur[0])
+        if i < 0 or i >= len(self._filtered):
+            self.sel_var.set("")
+            return
+        w = self._filtered[i]
+        st = "مصغّرة — ستُستعاد عند بدء البث" if w["minimized"] else "ظاهرة"
+        self.sel_var.set(f"{w['title']}   |   {w['w']}×{w['h']}   |   HWND {w['hwnd']}   |   {st}")
+
+    def _choose(self):
+        cur = self.lb.curselection()
+        if not cur or not self._filtered:
+            return
+        i = int(cur[0])
+        if i < 0 or i >= len(self._filtered):
+            return
+        self.result = self._filtered[i]
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+
 class ScreenTab(BaseTab):
     LABEL = "شاشة"
     ROW_TEXT = "قناة الشاشة:"
@@ -2505,10 +3389,17 @@ class ScreenTab(BaseTab):
         self.adev = tk.StringVar()
         self.display = tk.StringVar(value=":0.0")
         self.rx, self.ry, self.rw, self.rh = (tk.StringVar() for _ in range(4))
+        # التقاط نافذة محددة فقط (بدلاً من الشاشة/المنطقة)
+        self.use_window = tk.BooleanVar(value=False)
+        self.win_title = tk.StringVar(value="")
+        self.win_hwnd = tk.StringVar(value="")
+        self._win_display = tk.StringVar(value="— (لم تُختر نافذة)")
+        self.win_title.trace_add("write", lambda *a: self._update_win_label())
+        self.win_hwnd.trace_add("write", lambda *a: self._update_win_label())
 
         r1 = PFrame(box, fg_color="transparent")
         r1.pack(fill="x", pady=2)
-        chk(r1, "إظهار المؤشر (الماوس)", self.draw_mouse).pack(side="left", padx=8)
+        chk(r1, "إظهار المؤشر (الماوس — للشاشة/المنطقة)", self.draw_mouse).pack(side="left", padx=8)
         if not IS_WIN:
             lbl(r1, "DISPLAY:", MUTED, 12).pack(side="left", padx=(8, 3))
             ent(r1, self.display, 6).pack(side="left")
@@ -2517,13 +3408,48 @@ class ScreenTab(BaseTab):
         if IS_WIN:
             btn(r1, "عرض الأجهزة", self.list_devices, "neutral", width=110).pack(side="left", padx=8)
 
+        rw = PFrame(box, fg_color="transparent")
+        rw.pack(fill="x", pady=2)
+        chk(rw, "التقاط نافذة محددة فقط (بدلاً من الشاشة كاملة)", self.use_window).pack(side="left", padx=8)
+        btn(rw, "اختيار نافذة...", self.pick_window, "primary", width=120).pack(side="left", padx=(6, 8))
+        lbl(rw, "النافذة:", MUTED, 12).pack(side="left")
+        lbl(rw, "", ACCENT, 12, textvariable=self._win_display).pack(side="left", padx=(5, 8))
+        self._update_win_label()
+
         r2 = PFrame(box, fg_color="transparent")
         r2.pack(fill="x", pady=2)
-        lbl(r2, "التقاط منطقة فقط (فارغ = الشاشة كاملة)     X:", MUTED, 12).pack(side="left", padx=(8, 4))
+        lbl(r2, "التقاط منطقة من الشاشة فقط (فارغ = الشاشة كاملة؛ يُتجاهل عند اختيار نافذة)     X:", MUTED, 12).pack(side="left", padx=(8, 4))
         for var, text in ((self.rx, ""), (self.ry, "Y:"), (self.rw, "العرض:"), (self.rh, "الارتفاع:")):
             if text:
                 lbl(r2, text, MUTED, 12).pack(side="left", padx=(10, 4))
             ent(r2, var, 5).pack(side="left")
+
+    def _update_win_label(self):
+        t = self.win_title.get().strip()
+        h = self.win_hwnd.get().strip()
+        if t and h:
+            txt = f"{t}   [HWND {h}]"
+        elif t:
+            txt = t
+        elif h:
+            txt = f"HWND {h}"
+        else:
+            txt = "— (لم تُختر نافذة)"
+        if len(txt) > 72:
+            txt = txt[:69] + "…"
+        self._win_display.set(txt)
+
+    def pick_window(self):
+        if not IS_WIN:
+            show_msg(self, "نافذة محددة", "التقاط نافذة محددة مدعوم على ويندوز فقط حالياً.")
+            return
+        dlg = WindowPickerDialog(self)
+        w = dlg.result
+        if w:
+            self.win_title.set(w["title"])
+            self.win_hwnd.set(str(w["hwnd"]))
+            self.use_window.set(True)
+            self._update_win_label()
 
     def list_devices(self):
         ff = self.app.ffmpeg.get().strip() or "ffmpeg"
@@ -2574,7 +3500,17 @@ class ScreenTab(BaseTab):
         cfg.adev = self.adev.get().strip()
         cfg.display = self.display.get().strip() or ":0.0"
         cfg.region = None
-        if self.rw.get().strip() and self.rh.get().strip():
+        cfg.window = None
+        if self.use_window.get():
+            if not IS_WIN:
+                raise ValueError("التقاط نافذة محددة مدعوم على ويندوز فقط حالياً")
+            win = resolve_window(self.win_hwnd.get(), self.win_title.get())
+            cfg.window = win
+            if str(self.win_hwnd.get()).strip() != str(win["hwnd"]):
+                self.win_hwnd.set(str(win["hwnd"]))
+            if self.win_title.get().strip() != win["title"]:
+                self.win_title.set(win["title"])
+        elif self.rw.get().strip() and self.rh.get().strip():
             try:
                 cfg.region = (int(self.rx.get() or 0), int(self.ry.get() or 0),
                               int(self.rw.get()), int(self.rh.get()))
@@ -2587,7 +3523,192 @@ class ScreenTab(BaseTab):
                 raise ValueError("عرض وارتفاع المنطقة يجب أن يكونا عددين زوجيين")
         return cfg
 
+    def _ff_log(self, p):
+        """قراءة سجل ffmpeg (الإحصاءات/الأخطاء) من stderr وإرساله لسجل القناة."""
+        try:
+            for line in io.TextIOWrapper(p.stderr, encoding="utf-8", errors="replace"):
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("frame=") or line.startswith("size="):
+                    self.q.put(("stat", line))
+                else:
+                    self.q.put(("log", line))
+        except (OSError, ValueError):
+            pass
+
+    def _window_cmd(self, cfg, w, h, src_name):
+        """أمر ffmpeg لالتقاط نافذة محددة: إطارات BGRA خام من PrintWindow عبر pipe:0."""
+        s = cfg.s
+        fps = f"{s.fps:g}"
+        cmd = [cfg.ffmpeg, "-hide_banner", "-use_wallclock_as_timestamps", "1",
+               "-f", "rawvideo", "-pix_fmt", "bgra", "-video_size", f"{w}x{h}",
+               "-framerate", fps, "-i", "pipe:0"]
+        if cfg.adev:
+            cmd += ["-f", "dshow", "-rtbufsize", "256M", "-i", f"audio={cfg.adev}"]
+        vf = build_vf(s, with_fps=True)
+        graph, logo_path = self._build_overlay(vf, src_name, None, None,
+                                               logo_index=(2 if cfg.adev else 1))
+        if logo_path:
+            cmd += ["-i", logo_path]
+        if graph:
+            cmd += ["-filter_complex", graph, "-map", "[vout]"]
+        else:
+            cmd += ["-map", "0:v:0"]
+        if cfg.adev and not s.noaudio:
+            cmd += ["-map", "1:a:0?"]
+        if (not graph) and vf:
+            cmd += ["-vf", vf]
+        cmd += s.vargs
+        cmd += s.aargs if (cfg.adev and not s.noaudio) else ["-an"]
+        cmd += cfg.extra
+        cmd += ["-f", "mpegts", s.url]
+        return cmd
+
+    def _run_window_job(self, cfg, win):
+        """بث نافذة محددة عبر PrintWindow + أنبوب rawvideo إلى ffmpeg (يلتقط Chrome/VLC/النوافذ الخلفية).
+        النوافذ المصغّرة تُؤوّى مؤقتاً خلف حافة الشاشة لاستمرار الرسم والالتقاط الحي."""
+        s = cfg.s
+        hwnd = int(win["hwnd"])
+        src_name = "نافذة: " + win["title"]
+        cap = None
+        p = None
+        parker = _WindowParker()
+        try:
+            act = parker.sync(hwnd)
+            if act == "parked":
+                self.q.put(("log", f"النافذة «{win['title']}» كانت مصغّرة — ستُبث عبر إيوائها خلف حافة "
+                                   f"الشاشة مع شريحة ظاهرة، وستُعاد لحالتها الأصلية عند إيقاف البث "
+                                   f"(لإظهارها أثناء البث اضغط زرها في شريط المهام)."))
+            elif act == "failed":
+                self.q.put(("log", "تعذر تجهيز النافذة المصغّرة للالتقاط (قد ترفض النقل/التفعيل) — "
+                                   "قد يتعذر الالتقاط حتى استعادتها."))
+
+            cap = _WinPrintCapture(hwnd)
+            w, h = cap.size
+            if w < 2 or h < 2:
+                cap.close()
+                time.sleep(0.3)
+                cap = _WinPrintCapture(hwnd)
+                w, h = cap.size
+            if w < 2 or h < 2:
+                self.q.put(("log", "تعذر قراءة حجم النافذة المختارة (قد تكون مصغّرة أو مغلقة)."))
+                return
+
+            fps = float(s.fps)
+            # انتظار أول إطار صالح (بعد استعادة نافذة مصغّرة/أول رسم)
+            deadline = time.monotonic() + 3.0
+            got = False
+            while not self.stop_event.is_set() and time.monotonic() < deadline:
+                if not cap.alive():
+                    self.q.put(("log", "أُغلقت النافذة المختارة قبل بدء البث."))
+                    return
+                if window_is_minimized(hwnd):
+                    parker.sync(hwnd)
+                if not window_is_minimized(hwnd) and cap.grab():
+                    got = True
+                    break
+                time.sleep(0.05)
+            if not got:
+                self.q.put(("log", "تعذر التقاط محتوى النافذة: " + (cap.last_error or "سبب غير معروف") +
+                                   "\nقد تكون محمية (DRM) أو لا تستجيب؛ جرّب نافذة أخرى أو التقاط الشاشة/المنطقة."))
+                return
+
+            self.q.put(("now", src_name))
+            self.q.put(("log", f"التقاط نافذة «{win['title']}» عبر PrintWindow: {w}x{h} @ {fps:g} fps "
+                               f"(HWND {hwnd}) — مؤشر الماوس لا يظهر في وضع النافذة."))
+            cmd = self._window_cmd(cfg, w, h, src_name)
+            self.q.put(("log", "$ " + fmt_cmd(cmd)))
+            try:
+                p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.PIPE, creationflags=PROC_FLAGS)
+            except OSError as e:
+                self.q.put(("log", f"تعذر تشغيل ffmpeg: {e}"))
+                return
+            self.proc = p
+            threading.Thread(target=self._ff_log, args=(p,), daemon=True).start()
+            if self.stop_event.is_set():
+                self._term(p)
+
+            interval = 1.0 / max(0.5, fps)
+            next_t = time.monotonic()
+            warned_min = False
+            while not self.stop_event.is_set() and p.poll() is None:
+                if not cap.alive():
+                    self.q.put(("log", "أُغلقت النافذة المختارة — إيقاف البث."))
+                    break
+                act = parker.sync(hwnd)
+                if act == "parked":
+                    self.q.put(("log", "النافذة صُغّرت — نُقلت مؤقتاً خلف حافة الشاشة مع شريحة ظاهرة "
+                                       "لاستمرار الالتقاط الحي، وستُعاد لحالتها الأصلية عند إيقاف البث "
+                                       "(لإظهارها اضغط زرها في شريط المهام)."))
+                    warned_min = False
+                elif act == "restored":
+                    self.q.put(("log", "أُعيد عرض النافذة على الشاشة في مكانها الأصلي — الالتقاط الحي مستمر."))
+                    warned_min = False
+                elif act == "reclaimed":
+                    self.q.put(("log", "أعاد المستخدم النافذة إلى الشاشة — استئناف التقاطها في موضعها الجديد."))
+                if window_is_minimized(hwnd):
+                    if not warned_min:
+                        msg = ("النافذة مصغّرة وتعذر إيواؤها مؤقتاً — يُعاد إرسال آخر إطار حتى استعادتها."
+                               if act == "failed" else
+                               "النافذة مصغّرة — يُعاد إرسال آخر إطار حتى استعادتها.")
+                        self.q.put(("log", msg))
+                        warned_min = True
+                else:
+                    if warned_min:
+                        self.q.put(("log", "استُعيدت النافذة — استئناف الالتقاط الحي."))
+                        warned_min = False
+                    cap.grab()  # لو فشل مؤقتاً نُرسل آخر إطار صالح من نفس المخزن
+                try:
+                    p.stdin.write(cap.view)
+                except (BrokenPipeError, OSError, ValueError):
+                    break
+                next_t += interval
+                now = time.monotonic()
+                wait = next_t - now
+                if wait > 0:
+                    if self.stop_event.wait(wait):
+                        break
+                elif wait < -interval * 2:
+                    next_t = now
+
+            try:
+                p.stdin.close()
+            except (OSError, ValueError):
+                pass
+            if self.stop_event.is_set() and p.poll() is None:
+                self._term(p)
+            try:
+                rc = p.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                self._term(p)
+                try:
+                    rc = p.wait(timeout=3)
+                except Exception:  # noqa
+                    rc = -1
+            self.proc = None
+            p = None
+            if not self.stop_event.is_set():
+                self.q.put(("log", f"توقف ffmpeg (الكود {rc})"))
+        finally:
+            if p is not None and p.poll() is None:
+                self._term(p)
+            self.proc = None
+            if cap is not None:
+                cap.close()
+            if parker.active:
+                try:
+                    if parker.restore(hwnd):
+                        self.q.put(("log", f"أُعيدت النافذة «{win['title']}» إلى حالتها الأصلية (تصغير/موضع)."))
+                except Exception:  # noqa
+                    pass
+            self._cleanup_overlay_tmp()
+
     def run_job(self, cfg):
+        win = getattr(cfg, "window", None)
+        if IS_WIN and win:
+            return self._run_window_job(cfg, win)
         s = cfg.s
         fps = f"{s.fps:g}"
         cmd = [cfg.ffmpeg, "-hide_banner"]
@@ -2615,7 +3736,8 @@ class ScreenTab(BaseTab):
         vf = build_vf(s, with_fps=False)
         # تعديلات الفيديو (لوجو/بيانات العرض/إعلان): اللوجو إدخال إضافي بعد إدخال الصوت إن وُجد
         # (الشاشة بلا مدة معروفة، لذا يظهر الاسم «الشاشة» و«—» للتالي ولا يظهر عدّ عكسي)
-        graph, logo_path = self._build_overlay(vf, "الشاشة", None, None,
+        src_name = "الشاشة"
+        graph, logo_path = self._build_overlay(vf, src_name, None, None,
                                                logo_index=(2 if cfg.adev else 1))
         if logo_path:
             cmd += ["-i", logo_path]
@@ -2628,7 +3750,7 @@ class ScreenTab(BaseTab):
         cmd += cfg.extra
         cmd += ["-f", "mpegts", s.url]
 
-        self.q.put(("now", "الشاشة"))
+        self.q.put(("now", src_name))
         try:
             rc = self.run_proc(cmd)
         finally:
@@ -4629,7 +5751,7 @@ class CensorTab(BaseTab):
         ent(r5, self.delay_sec, 5).pack(side="left")
         lbl(r5, "ضبط دقيق للصوت (ms، موجب = الصوت أبطأ):", MUTED, 12).pack(side="left", padx=(14, 4))
         ent(r5, self.av_trim_ms, 6).pack(side="left")
-        lbl(r5, "(الصورة والصوت يتأخران معاً بنفس المدة؛ التأخير يمتص تقطّع المعالجة ويثبّت التزامن. "
+        lbl(r5, "(الصورة والصوت يتأخران معاً بنفس المدة؛ . "
                 "يستهلك ذاكرة ≈ حجم الإطار × FPS × المدة)", MUTED, 12).pack(side="left", padx=10)
 
         # ---- بطاقة التشويش / OCR
@@ -4655,6 +5777,9 @@ class CensorTab(BaseTab):
         self.blur_type = tk.StringVar(value="GaussianBlur")
         self.passes = tk.StringVar(value="2")
         self.blur_strength = tk.StringVar(value="100")
+        # نسب تصغير/تكبير صندوق التمويه حول مركزه: العرض والارتفاع كلٌّ على حدة (100 = دون تغيير)
+        self.blur_box_scale_w = tk.StringVar(value="100")
+        self.blur_box_scale_h = tk.StringVar(value="100")
         # شرط ثبات موضع النص على الشاشة: يمنع تمويه الكلمات المتحركة داخل المشهد
         self.static_only = tk.BooleanVar(value=True)
         self.static_px = tk.StringVar(value="16")
@@ -4674,6 +5799,8 @@ class CensorTab(BaseTab):
         self.save_verify = tk.BooleanVar(value=False)
         self.hold_sec = tk.StringVar(value="2")
         self.priority_zone = tk.BooleanVar(value=True)
+        self.prio_abs = tk.BooleanVar(value=False)
+        self.prio_abs_sec = tk.StringVar(value="2")
         # مناطق تُستثنى من OCR: قائمة (x1, y1, x2, y2) بإحداثيات نسبية 0..1 من أبعاد الإطار
         self.ignore_regions = []
         # مناطق تمويه ثابتة (مربعات مختارة يدوياً): تُموَّه كل إطار بدون OCR
@@ -4704,6 +5831,10 @@ class CensorTab(BaseTab):
         ent(o1, self.passes, 3).pack(side="left")
         lbl(o1, "شدة التمويه %:", MUTED, 12).pack(side="left", padx=(10, 4))
         ent(o1, self.blur_strength, 4).pack(side="left")
+        lbl(o1, "حجم مربع البلور — العرض %:", MUTED, 12).pack(side="left", padx=(10, 4))
+        ent(o1, self.blur_box_scale_w, 4).pack(side="left")
+        lbl(o1, "الارتفاع %:", MUTED, 12).pack(side="left", padx=(6, 4))
+        ent(o1, self.blur_box_scale_h, 4).pack(side="left")
         lbl(o1, "نعومة الحواف (px):", MUTED, 12).pack(side="left", padx=(10, 4))
         ent(o1, self.edge_soft, 3).pack(side="left")
         lbl(o1, "تخفيف توهّج التمويه %:", MUTED, 12).pack(side="left", padx=(10, 4))
@@ -4746,7 +5877,10 @@ class CensorTab(BaseTab):
         ent(o5, self.hold_sec, 5).pack(side="left")
         lbl(o5, "(كلما وجد OCR الهدف في نفس المكان يُعاد عدّ المدة من جديد؛ 0 = بدون احتفاظ)",
             MUTED, 12).pack(side="left", padx=10)
-        chk(o5, "أولوية منطقة الهدف (قراءة سريعة لمكانه)", self.priority_zone).pack(side="left", padx=(6, 6))
+        chk(o5, "أولوية منطقة الهدف ", self.priority_zone).pack(side="left", padx=(6, 6))
+        chk(o5, "أولوية مطلقة", self.prio_abs).pack(side="left", padx=(6, 4))
+        ent(o5, self.prio_abs_sec, 4).pack(side="left")
+        lbl(o5, "ث", MUTED, 12).pack(side="left", padx=(2, 6))
         btn(o5, "تجربة OCR على صور...", self.test_images, "primary", width=170).pack(side="left", padx=10)
 
         o6 = PFrame(box, fg_color="transparent")
@@ -4760,8 +5894,10 @@ class CensorTab(BaseTab):
         ent(o6, self.max_tilt, 4).pack(side="left")
         o6b = PFrame(box, fg_color="transparent")
         o6b.pack(fill="x", pady=(0, 2))
-        lbl(o6b, "لا يُموَّه إلا نص يبقى في نفس مكانه على الشاشة (كلمة متراكبة لا تتحرك مع الكاميرا)؛ "
-                 "الكلمات المتحركة داخل المشهد تُتجاهل. «تأكيدات» = عدد قراءات OCR المتتالية في نفس الموضع (1 = فوري).",
+        #"لا يُموَّه إلا نص يبقى في نفس مكانه على الشاشة (كلمة متراكبة لا تتحرك مع الكاميرا)؛ "
+        # "الكلمات المتحركة داخل المشهد تُتجاهل. «تأكيدات» = عدد قراءات OCR المتتالية في نفس الموضع (1 = فوري).",
+        lbl(o6b, "لا يُموَّه إلا نص يبقى في نفس مكانه على الشاشة؛ "
+                 "  في نفس الموضع (1 = فوري).",
             MUTED, 12).pack(side="left", padx=8)
 
         o4 = PFrame(box, fg_color="transparent")
@@ -5112,6 +6248,8 @@ class CensorTab(BaseTab):
         cfg.blur_type = self.blur_type.get()
         cfg.passes = inum(self.passes, "عدد مرات التمويه", 1, 10)
         cfg.blur_strength = inum(self.blur_strength, "شدة التمويه", 1, 100)
+        cfg.blur_box_scale_w = inum(self.blur_box_scale_w, "عرض مربع البلور", 10, 200)
+        cfg.blur_box_scale_h = inum(self.blur_box_scale_h, "ارتفاع مربع البلور", 10, 200)
         cfg.edge_soft = inum(self.edge_soft, "نعومة الحواف", 0, 40)
         cfg.glow_cut = inum(self.glow_cut, "تخفيف توهّج التمويه", 0, 100)
         cfg.max_box_w = inum(self.max_box_w, "أقصى عرض للنص المموَّه", 0, 20000)
@@ -5137,6 +6275,13 @@ class CensorTab(BaseTab):
         cfg.ocr_flag = self._ocr_flag
         cfg.gpu = self.gpu.get()
         cfg.priority_zone = bool(self.priority_zone.get())
+        cfg.prio_abs = bool(self.prio_abs.get())
+        try:
+            cfg.prio_abs_sec = float(str(self.prio_abs_sec.get()).strip().replace("،", ".").replace(",", ".") or "0")
+        except ValueError:
+            raise ValueError("قيمة غير صحيحة في الحقل: ثواني الأولوية المطلقة")
+        if not (0.0 <= cfg.prio_abs_sec <= 60.0):
+            raise ValueError("ثواني الأولوية المطلقة يجب أن تكون بين 0 و 60 ثانية")
         cfg.cpu_threads = inum(self.cpu_threads, "أنوية المعالج لـ OCR", 0, 512)
         cfg.save_verify = self.save_verify.get()
         cfg.ignore_regions = [tuple(r) for r in getattr(self, "ignore_regions", [])]
@@ -5341,14 +6486,22 @@ class CensorTab(BaseTab):
         return False
 
     def _ocr_kwargs(self, cfg):
-        """وسائط readtext: تقييد الحروف المسموحة يرفع دقة قراءة الرموز @#$ في أوضاع الكود العشوائي."""
+        """وسائط readtext: تقييد الحروف المسموحة وضبط عتبات CRAFT يرفع دقة قراءة الأكواد البيضاء
+        والرموز @#$ على خلفيات مزدحمة (مثل الشباك ولوحات الإعلانات)."""
         kw = {}
         if cfg.target_mode == self.TARGET_RANDOM_MIX:
             kw["allowlist"] = (string.ascii_letters + string.digits + " " +
                                "!@#$%^&*()-_=+[]{};:'\",.<>/?\\|`~")
             kw["width_ths"] = 0.8
+            kw["low_text"] = 0.3
+            kw["link_threshold"] = 0.3
+            kw["text_threshold"] = 0.6
         elif cfg.target_mode == self.TARGET_RANDOM:
             kw["allowlist"] = string.ascii_letters + " "
+            kw["width_ths"] = 0.8
+            kw["low_text"] = 0.3
+            kw["link_threshold"] = 0.3
+            kw["text_threshold"] = 0.6
         return kw
 
     def _ocr_items(self, cv2, reader, cfg, frame, max_w=None, skip_ignore=False):
@@ -5367,6 +6520,7 @@ class CensorTab(BaseTab):
             # تغطية مناطق التجاهل بلون موحّد قبل OCR حتى لا يكتشف النصوص داخلها
             img = img.copy()
             ih, iw = img.shape[:2]
+            fill = 0 if img.ndim == 2 else (0, 0, 0)
             for r in regions:
                 try:
                     rx1 = max(0, min(iw, int(round(float(r[0]) * iw))))
@@ -5376,7 +6530,11 @@ class CensorTab(BaseTab):
                 except Exception:  # noqa
                     continue
                 if rx2 > rx1 and ry2 > ry1:
-                    img[ry1:ry2, rx1:rx2] = (0, 0, 0)
+                    img[ry1:ry2, rx1:rx2] = fill
+        # في أوضاع الكود العشوائي: تحويل الإطار للرمادي يقلل تشتت الألوان (العشب/الإعلانات)
+        # فيرفع دقة التقاط النصوص البيضاء ويسرّع EasyOCR على المعالج بنحو 25-30%.
+        if img.ndim == 3 and cfg.target_mode in (self.TARGET_RANDOM, self.TARGET_RANDOM_MIX):
+            img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         kw = self._ocr_kwargs(cfg)
         try:
             with cfg.ocr_lock:
@@ -5481,15 +6639,26 @@ class CensorTab(BaseTab):
                     ok = True
                     for k in range(1, len(chain)):
                         a, b = chain[k - 1]["box"], chain[k]["box"]
+                        ha, hb = max(1, a[3] - a[1]), max(1, b[3] - b[1])
+                        cya, cyb = (a[1] + a[3]) / 2.0, (b[1] + b[3]) / 2.0
                         gap = b[0] - a[2]
-                        if gap > 0.8 * max(a[3] - a[1], b[3] - b[1]):
+                        if gap > 0.8 * max(ha, hb):
+                            ok = False
+                            break
+                        # منع لصق لافتة/خلفية كبيرة ومنحرفة رأسياً بالكود (مثل RIS بجانب QWE!@QWE)
+                        if not (0.65 <= hb / float(ha) <= 1.54) or abs(cya - cyb) > 0.35 * min(ha, hb):
                             ok = False
                             break
                     if not ok:
                         continue
                     text = "".join(c["text"] for c in chain)
+                    # إزالة شظية منفصلة بمسافة في الطرف (مثل ضجيج لوحة إعلان ملاصقة للكود)
                     if any(ch.isspace() for ch in text):
-                        continue
+                        parts = [p for p in text.split() if len(p) >= 2]
+                        if len(parts) == 1 and j == i:
+                            text = parts[0]
+                        else:
+                            continue
                     if j > i and all(ch.isalpha() for ch in text):
                         continue  # لا نلصق كلمات عادية؛ اللصق فقط عند وجود رمز/رقم في القطع
                     tot = sum(max(1, len(c["text"])) for c in chain)
@@ -5520,20 +6689,38 @@ class CensorTab(BaseTab):
             mt = float(getattr(cfg, "max_tilt", 0.0) or 0.0)
             if mt > 0.0:
                 # النص المتراكب لا يميل مع الكاميرا؛ نستبعد النص المائل/المنحني داخل المشهد
-                items = [it for it in items if float(it.get("tilt", 0.0)) <= mt]
+                # مع إبقاء قطع الرموز الصغيرة غير الأبجدية لتدخل في اللصق دون أن ينقطع الكود
+                items = [
+                    it for it in items
+                    if float(it.get("tilt", 0.0)) <= mt
+                    or (cfg.target_mode == self.TARGET_RANDOM_MIX
+                        and len(it.get("text", "")) <= 2
+                        and not any(ch.isalpha() for ch in it.get("text", "")))
+                ]
         m = cfg.margin
         details = []
         for (rbox, text, conf) in self._candidates(cfg, items):
             rx1, ry1, rx2, ry2 = rbox
-            # في أوضاع الكود العشوائي: هامش أفقي إضافي يغطي أي أحرف طرفية قد يُسقطها OCR
-            # (يمتد بنسبة من ارتفاع النص مهما كانت دقة الفيديو)
+            th = max(1, ry2 - ry1)
+            # في أوضاع الكود العشوائي: هامش أفقي متناسب مع ارتفاع النص عندما يُشتبه بقصّ حرف أو رمز طرفي
+            # (أقصر من الحد الأدنى أو يبدأ/ينتهي برمز مثل # أو @)
+            ml = mr = m
             if cfg.target_mode in (self.TARGET_RANDOM, self.TARGET_RANDOM_MIX):
-                mx = max(m, cfg.code_pad)  # تمويه ضيق: بدون توسيع أفقي إجباري
-            else:
-                mx = m
-            x1 = max(0, rx1 - mx)
+                base_pad = max(m, cfg.code_pad)
+                ml = mr = base_pad
+                t_clean = text.strip()
+                if t_clean and len(t_clean) < cfg.code_min:
+                    extra = int(round(th * 0.5))
+                    ml = max(ml, extra)
+                    mr = max(mr, extra)
+                if cfg.target_mode == self.TARGET_RANDOM_MIX and t_clean:
+                    if not t_clean[0].isalnum():
+                        ml = max(ml, int(round(th * 0.6)))
+                    if not t_clean[-1].isalnum():
+                        mr = max(mr, int(round(th * 0.6)))
+            x1 = max(0, rx1 - ml)
             y1 = max(0, ry1 - m)
-            x2 = min(w, rx2 + mx)
+            x2 = min(w, rx2 + mr)
             y2 = min(h, ry2 + m)
             if rx2 - rx1 < 4 or ry2 - ry1 < 4 or x2 - x1 < 2 or y2 - y1 < 2:
                 continue
@@ -5668,9 +6855,15 @@ class CensorTab(BaseTab):
                 continue
             ot = old_tracks[best[1]]
             used.add(best[1])
-            if static and not self._same_place(ot["raw"], nt["raw"], tol):
+            ref_box = ot.get("anchor") or ot["raw"]
+            if static and not self._same_place(ref_box, nt["raw"], tol):
                 if ot.get("ok"):
-                    dead.add(best[1])  # تحرّك عن موضعه الثابت: أوقف التمويه فوراً
+                    # لا نلغي التمويه المؤكّد من قراءة واحدة متذبذبة (مثل تداخل الشبكة أو الإعلان خلف الكود)؛
+                    # ننتظر قراءتين متتاليتين خارج الموضع الثابت حتى لا يقطع التمويه ويظهر الهدف لحظياً.
+                    mm = int(ot.get("miss_move", 0)) + 1
+                    ot["miss_move"] = mm
+                    if mm >= 2:
+                        dead.add(best[1])  # تحرّك فعلياً عن موضعه الثابت: أوقف التمويه
                 else:
                     # مسار غير مؤكد بعد: ننقله لأحدث موضع (نص متحرك) ونصفّر التأكيدات
                     ot["raw"] = list(nt["raw"])
@@ -5680,7 +6873,9 @@ class CensorTab(BaseTab):
                     ot["conf"] = nt["conf"]
                     ot["seen"] = 1
                     ot["hit"] = now
+                    ot["miss_move"] = 0
                 continue
+            ot["miss_move"] = 0
             ot["hit"] = now
             ot["text"] = nt["text"]
             ot["conf"] = nt["conf"]
@@ -5776,20 +6971,23 @@ class CensorTab(BaseTab):
             boxes.append((x1, y1, x2, y2))
         return boxes
 
-    def _detect_hot(self, cv2, reader, cfg, frame, hot):
-        """قراءة سريعة لمناطق صغيرة حول آخر مكان ظهر فيه الهدف (بدقة الفيديو الأصلية دون تصغير الإطار كله)."""
+    def _detect_hot(self, cv2, reader, cfg, frame, hot, ref_w=0):
+        """قراءة سريعة لمناطق صغيرة حول آخر مكان ظهر فيه الهدف بنفس مقياس المسح الكامل (ref_w)
+        بدلاً من دقة 1000px البطيئة، فتكون أسرع بـ 5-7 مرات مع الحفاظ على اتساق نتائج EasyOCR."""
         h, w = frame.shape[:2]
         out = []
+        scale_ratio = (float(ref_w) / float(w)) if (ref_w and w > ref_w) else 1.0
         for z in hot:
             bw, bh = z[2] - z[0], z[3] - z[1]
             px = max(40, int(bw * 0.25))
-            py = max(30, int(bh * 1.0))
+            py = max(30, int(bh * 0.8))
             cx1, cy1 = max(0, z[0] - px), max(0, z[1] - py)
             cx2, cy2 = min(w, z[2] + px), min(h, z[3] + py)
             crop = frame[cy1:cy2, cx1:cx2]
             if crop.shape[0] < 8 or crop.shape[1] < 8:
                 continue
-            for (exp, raw, text, conf) in self._detect_details(cv2, reader, cfg, crop, max_w=1000, skip_ignore=True):
+            crop_max_w = max(160, int(round(crop.shape[1] * scale_ratio))) if scale_ratio < 1.0 else 0
+            for (exp, raw, text, conf) in self._detect_details(cv2, reader, cfg, crop, max_w=crop_max_w, skip_ignore=True):
                 e = (max(0, exp[0] + cx1), max(0, exp[1] + cy1), min(w, exp[2] + cx1), min(h, exp[3] + cy1))
                 r = (raw[0] + cx1, raw[1] + cy1, raw[2] + cx1, raw[3] + cy1)
                 if any(self._same_place(r, o[1], 6) for o in out):
@@ -5812,7 +7010,10 @@ class CensorTab(BaseTab):
             target = max(0.05, hold / 3.0) if hold > 0 else 0.5
         conf_max = int(getattr(cfg, "ocr_max_w", 0) or 0)
         hot, cycle, hot_logged = [], 0, False
-        hot_keep = 10.0                              # ثوانٍ: تُهمل المنطقة إن لم يظهر فيها الهدف
+        prio_abs = bool(getattr(cfg, "prio_abs", False))
+        prio_abs_sec = max(0.0, float(getattr(cfg, "prio_abs_sec", 0.0) or 0.0))
+        abs_until = 0.0
+        hot_keep = max(2.0, prio_abs_sec) if (prio_abs and prio_abs_sec > 0) else 2.0  # ثوانٍ: تُهمل المنطقة سريعاً إذا اختفى الهدف منها
         full_every = max(2, int(getattr(cfg, "prio_full_every", 3) or 3))   # مسح كامل كل N قراءات
         hi = lo = 0
         cur_w = None
@@ -5839,15 +7040,16 @@ class CensorTab(BaseTab):
             t0 = time.monotonic()
             full_scan = True
             try:
-                prio = bool(getattr(cfg, "priority_zone", False))
+                prio = bool(getattr(cfg, "priority_zone", False)) or (prio_abs and prio_abs_sec > 0)
                 now_t = time.monotonic()
                 if prio:
                     hot = [z for z in hot if now_t - z[4] <= hot_keep]
                 cycle += 1
                 details = []
-                if prio and hot and (cycle % full_every != 0):
-                    # أولوية المنطقة: نبدأ بقراءة سريعة حول مكان آخر ظهور للهدف
-                    details = self._detect_hot(cv2, reader, cfg, job, hot)
+                in_abs = bool(prio_abs and prio_abs_sec > 0 and hot and now_t < abs_until)
+                if prio and hot and (in_abs or cycle % full_every != 0):
+                    # أولوية المنطقة / الأولوية المطلقة: نبدأ بقراءة سريعة حول مكان آخر ظهور للهدف بنفس مقياس المسح الكامل
+                    details = self._detect_hot(cv2, reader, cfg, job, hot, ref_w=cur_w)
                     full_scan = not details       # لم نجده هناك؟ مسح كامل فوراً (ربما تحرك أو اختفى)
                 if full_scan:
                     details = self._detect_details(cv2, reader, cfg, job, max_w=cur_w)
@@ -5857,9 +7059,14 @@ class CensorTab(BaseTab):
                         hot = [z for z in hot if not self._same_place(r, z[:4], 6)]
                         hot.append([r[0], r[1], r[2], r[3], now_t])
                     hot = hot[-max(1, int(getattr(cfg, "max_boxes", 0) or 4)):]
+                    if prio_abs and prio_abs_sec > 0 and (full_scan or not in_abs):
+                        abs_until = now_t + prio_abs_sec
                     if not hot_logged:
                         hot_logged = True
-                        self.q.put(("log", "أولوية المنطقة: سأقرأ مكان الهدف أولاً بقراءة سريعة، ومسح كامل دوري للبحث عن أهداف جديدة"))
+                        if prio_abs and prio_abs_sec > 0:
+                            self.q.put(("log", f"أولوية مطلقة ({prio_abs_sec:g}ث): التركيز على منطقة الهدف المكتشَفة دون مسح كامل خلال هذه المدة"))
+                        else:
+                            self.q.put(("log", "أولوية المنطقة: سأقرأ مكان الهدف أولاً بقراءة سريعة، ومسح كامل دوري للبحث عن أهداف جديدة"))
                 tracks = self._build_tracks(cv2, job, details, cfg=cfg) if details else []
             except Exception as e:  # noqa
                 self.q.put(("log", f"خطأ في OCR: {e}"))
@@ -5898,9 +7105,12 @@ class CensorTab(BaseTab):
                 st["busy"] = False
             # سقف حمل OCR: نرتاح بنصف زمن المعالجة (و%20 على الأقل حتى تجد حلقة الفيديو
             # و x264 أنوية حرة)، لكن لا ندع الفاصل يتجاوز ثلث مدة الاحتفاظ وإلا انقضت
-            # مدة التمويه قبل وصول النتيجة التالية (وهذا سبب انقطاعه طويلاً على المعالج)
+            # مدة التمويه قبل وصول النتيجة التالية (وهذا سبب انقطاعه طويلاً على المعالج).
+            # عند اكتشاف هدف جديد (tracks) نختصر الاستراحة لتسريع التأكيد الثاني فوراً.
             ms_s = ms / 1000.0
-            if hold > 0:
+            if tracks and getattr(cfg, "static_only", False) and int(getattr(cfg, "static_need", 2) or 1) > 1:
+                gap = min(0.15, 0.2 * ms_s)
+            elif hold > 0:
                 gap = min(0.5 * ms_s, max(0.2 * ms_s, hold / 3.0 - ms_s))
             else:
                 gap = 0.5 * ms_s
@@ -5915,7 +7125,9 @@ class CensorTab(BaseTab):
     def _apply_blur(self, cv2, cfg, frame, boxes):
         """تمويه كل صندوق ثم دمجه مع الأصل بقناع ناعم الحواف.
         الصندوق نفسه (النص + الهامش) يُمَوَّه بالكامل 100%، والتدرّج يمتد للخارج فقط بمقدار
-        «نعومة الحواف» (px)، فلا يغطي التمويه مساحة أكبر من الكلام ولا تظهر حدود مستطيلة حادة."""
+        «نعومة الحواف» (px)، فلا يغطي التمويه مساحة أكبر من الكلام ولا تظهر حدود مستطيلة حادة.
+        لأحجام النواة الكبيرة يُنفَّذ التمويه على نسخة مصغّرة ثم يُعاد تكبيرها خطياً (نفس النتيجة
+        البصرية الناعمة ولكن أسرع بنحو 8-12 مرة لمنع تقطّع الفيديو على المعالج)."""
         import numpy as np
         k = cfg.kernel
         st = max(1, min(100, int(getattr(cfg, "blur_strength", 100) or 100)))
@@ -5931,56 +7143,118 @@ class CensorTab(BaseTab):
         rad = int(np.ceil(3 * sigma)) + 1 if soft > 0 else 0
         pad = e + rad                           # منطقة العمل حول الصندوق
         fh, fw = frame.shape[:2]
+        mask_cache = getattr(self, "_blur_mask_cache", None)
+        if mask_cache is None:
+            mask_cache = {}
+            self._blur_mask_cache = mask_cache
+        # تصغير ذكي للأنوية الكبيرة: التمويه القوي لا يحتاج دقة البكسل الكاملة
+        if k >= 25:
+            ds_pref = 4
+        elif k >= 11:
+            ds_pref = 2
+        else:
+            ds_pref = 1
+        def _box_scale(attr):
+            val = getattr(cfg, attr, None)
+            if val is None:
+                val = getattr(cfg, "blur_box_scale", 100)  # توافق مع الإعدادات القديمة (نسبة واحدة للاثنين)
+            try:
+                f = float(val or 100) / 100.0
+            except (TypeError, ValueError):
+                f = 1.0
+            return max(0.1, min(2.0, f))
+        box_scale_w = _box_scale("blur_box_scale_w")
+        box_scale_h = _box_scale("blur_box_scale_h")
         for (x1, y1, x2, y2) in boxes:
-            x1 = max(0, int(x1)); y1 = max(0, int(y1))
-            x2 = min(fw, int(x2)); y2 = min(fh, int(y2))
+            x1 = float(x1); y1 = float(y1)
+            x2 = float(x2); y2 = float(y2)
+            if box_scale_w != 1.0 or box_scale_h != 1.0:
+                cx = (x1 + x2) * 0.5
+                cy = (y1 + y2) * 0.5
+                hw = max(1.0, (x2 - x1) * 0.5 * box_scale_w)
+                hh = max(1.0, (y2 - y1) * 0.5 * box_scale_h)
+                x1, x2 = cx - hw, cx + hw
+                y1, y2 = cy - hh, cy + hh
+            x1 = max(0, int(round(x1))); y1 = max(0, int(round(y1)))
+            x2 = min(fw, int(round(x2))); y2 = min(fh, int(round(y2)))
             if x2 - x1 < 2 or y2 - y1 < 2:
                 continue
             X1 = max(0, x1 - pad); Y1 = max(0, y1 - pad)
             X2 = min(fw, x2 + pad); Y2 = min(fh, y2 + pad)
             orig = frame[Y1:Y2, X1:X2]
+            mh, mw = orig.shape[:2]
+            # اختيار عامل التصغير بحيث تبقى النسخة المصغّرة ذات أبعاد كافية
+            ds = ds_pref
+            while ds > 1 and (mw // ds < 16 or mh // ds < 16):
+                ds //= 2
+            if ds > 1:
+                sw = max(8, mw // ds)
+                sh = max(8, mh // ds)
+                work = cv2.resize(orig, (sw, sh), interpolation=cv2.INTER_AREA)
+                k_eff = max(3, int(round(k / float(ds))) | 1)
+            else:
+                work = orig
+                k_eff = k
             # النص الفاتح يُذيب بياضه في كل المربع فيظهر مستطيلاً أفتح من الخلفية (يبدو كحافة حادة مهما نعّمناها).
             # نخفف ذلك بخلط الأصل مع خلفية مقدَّرة بالوسيط (الوسيط يتجاهل خطوط الحروف الرفيعة) قبل التمويه.
             if glow > 0:
                 km = max(15, min(81, int((y2 - y1) * 0.9) | 1))
-                base = cv2.addWeighted(orig, 1.0 - glow, cv2.medianBlur(orig, km), glow, 0)
+                if ds > 1:
+                    km_w = max(3, int(round(km / float(ds))) | 1)
+                    mn_w = min(work.shape[0], work.shape[1])
+                    if km_w >= mn_w:
+                        km_w = max(3, (mn_w - 1) | 1)
+                    bg = cv2.medianBlur(work, km_w)
+                else:
+                    mn_w = min(work.shape[0], work.shape[1])
+                    km_w = min(km, mn_w if mn_w % 2 == 1 else mn_w - 1)
+                    bg = cv2.medianBlur(work, max(3, km_w | 1))
+                base_w = cv2.addWeighted(work, 1.0 - glow, bg, glow, 0)
             else:
-                base = orig.copy()
-            roi = base.copy()
+                base_w = work.copy()
+            roi_w = base_w.copy()
             for _ in range(cfg.passes):
                 if cfg.blur_type == "medianBlur":
-                    mn = min(roi.shape[0], roi.shape[1])
+                    mn = min(roi_w.shape[0], roi_w.shape[1])
                     if mn < 3:
-                        roi = cv2.GaussianBlur(roi, (3, 3), 0)
+                        roi_w = cv2.GaussianBlur(roi_w, (3, 3), 0)
                     else:
-                        kk = min(k, mn if mn % 2 == 1 else mn - 1)
+                        kk = min(k_eff, mn if mn % 2 == 1 else mn - 1)
                         if kk < 3:
                             kk = 3
-                        roi = cv2.medianBlur(roi, kk)
+                        roi_w = cv2.medianBlur(roi_w, kk)
                 else:
-                    kk = min(k, (min(roi.shape[0], roi.shape[1]) * 2) | 1)
+                    kk = min(k_eff, (min(roi_w.shape[0], roi_w.shape[1]) * 2) | 1)
                     kk = max(3, kk if kk % 2 == 1 else kk - 1)
-                    roi = cv2.GaussianBlur(roi, (kk, kk), 0)
+                    roi_w = cv2.GaussianBlur(roi_w, (kk, kk), 0)
+            roi = cv2.resize(roi_w, (mw, mh), interpolation=cv2.INTER_LINEAR) if ds > 1 else roi_w
             if soft <= 0:
                 frame[Y1:Y2, X1:X2] = roi
                 continue
-            mh, mw = Y2 - Y1, X2 - X1
-
-            def soft_mask(expand, sg):
-                # مستطيل كامل (1.0) يتلاشى للخارج؛ داخل الصندوق نفسه دائماً 1.0
-                m = np.zeros((mh, mw), np.float32)
-                cv2.rectangle(m, (x1 - X1 - expand, y1 - Y1 - expand),
-                              (x2 - X1 + expand - 1, y2 - Y1 + expand - 1), 1.0, -1)
-                r = int(np.ceil(3 * sg)) + 1
-                m = cv2.GaussianBlur(m, (r * 2 + 1, r * 2 + 1), sg, borderType=cv2.BORDER_REPLICATE)
-                m[y1 - Y1:y2 - Y1, x1 - X1:x2 - X1] = 1.0
-                return m
-
             # تدرّج على مرحلتين (أصلي ← تمويه خفيف ← تمويه كامل) كي تبدو الحافة بلورية لا مجرد تلاشٍ
-            kl = max(5, (k // 4) | 1)
-            light = cv2.GaussianBlur(base, (kl, kl), 0)
-            m_out = soft_mask(e, sigma)
-            m_in = soft_mask(int(round(soft / 4.0)), max(0.5, sigma / 2.0))
+            kl_w = max(3, (k_eff // 4) | 1)
+            light_w = cv2.GaussianBlur(base_w, (kl_w, kl_w), 0)
+            light = cv2.resize(light_w, (mw, mh), interpolation=cv2.INTER_LINEAR) if ds > 1 else light_w
+            key = (mh, mw, x1 - X1, y1 - Y1, x2 - X1, y2 - Y1, soft)
+            cached = mask_cache.get(key)
+            if cached is None:
+                def soft_mask(expand, sg):
+                    # مستطيل كامل (1.0) يتلاشى للخارج؛ داخل الصندوق نفسه دائماً 1.0
+                    m = np.zeros((mh, mw), np.float32)
+                    cv2.rectangle(m, (x1 - X1 - expand, y1 - Y1 - expand),
+                                  (x2 - X1 + expand - 1, y2 - Y1 + expand - 1), 1.0, -1)
+                    r = int(np.ceil(3 * sg)) + 1
+                    m = cv2.GaussianBlur(m, (r * 2 + 1, r * 2 + 1), sg, borderType=cv2.BORDER_REPLICATE)
+                    m[y1 - Y1:y2 - Y1, x1 - X1:x2 - X1] = 1.0
+                    return m
+                m_out = soft_mask(e, sigma)
+                m_in = soft_mask(int(round(soft / 4.0)), max(0.5, sigma / 2.0))
+                if len(mask_cache) >= 24:
+                    mask_cache.clear()
+                cached = (m_out, m_in)
+                mask_cache[key] = cached
+            else:
+                m_out, m_in = cached
             mid = cv2.blendLinear(light, orig, m_out, 1.0 - m_out)
             frame[Y1:Y2, X1:X2] = cv2.blendLinear(roi, mid, m_in, 1.0 - m_in)
         return frame
@@ -7389,6 +8663,22 @@ class App(PTk):
             except Exception:  # noqa
                 continue
 
+    @staticmethod
+    def _migrate_legacy_vars(tab, data):
+        """توافق مع الإعدادات المحفوظة قبل فصل حجم مربع البلور: blur_box_scale الواحد → العرض والارتفاع."""
+        if not isinstance(data, dict):
+            return
+        if hasattr(tab, "blur_box_scale_w") and hasattr(tab, "blur_box_scale_h"):
+            old = data.get("blur_box_scale")
+            if old is not None:
+                for key, var in (("blur_box_scale_w", tab.blur_box_scale_w),
+                                 ("blur_box_scale_h", tab.blur_box_scale_h)):
+                    if key not in data:
+                        try:
+                            var.set("" if old is None else str(old))
+                        except Exception:  # noqa
+                            pass
+
     def _channel_state(self, tab):
         extra = {}
         try:
@@ -7411,6 +8701,7 @@ class App(PTk):
             if name:
                 tab.ch_name = name
             self._apply_vars(tab, ch.get("vars") or {})
+            self._migrate_legacy_vars(tab, ch.get("vars") or {})
             st = ch.get("settings") or {}
             self._apply_vars(tab.settings.v, st.get("vars") or {})
             if "extra" in st:
