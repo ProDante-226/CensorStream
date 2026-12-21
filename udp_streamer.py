@@ -11,8 +11,10 @@
 
 المتطلبات: Python 3.8+  و ffmpeg و yt-dlp   (لا يحتاج أي مكتبة واجهة إضافية - tkinter مدمجة مع بايثون)
 وصفحة التشويش تحتاج أيضاً:  pip install opencv-python easyocr
-التشغيل:   python udp_streamer.py
+التشغيل:   python udp_streamer.py   (أو python udp_streamer.py --autostart للتشغيل التلقائي مع ويندوز)
 المشاهدة:  VLC -> Open Network Stream ->  udp://@224.2.2.2:1025
+ملاحظة:    يُحفظ settings.json تلقائياً وتُستأنف القنوات التي كانت تعمل عند إعادة فتح البرنامج،
+           ويمكن تفعيل تشغيل البرنامج تلقائياً مع ويندوز من قائمة «التشغيل» في أعلى النافذة.
 """
 
 import os
@@ -1080,6 +1082,57 @@ SETTINGS_VERSION = 1
 def settings_path():
     """مسار ملف حفظ إعدادات البرنامج (بجانب الملف التنفيذي/السكربت)."""
     return os.path.join(app_dir(), "settings.json")
+
+
+# مفتاح تسجيل ويندوز للتشغيل التلقائي مع بدء تشغيل الجهاز
+STARTUP_REG_NAME = "UDPStreamer"
+_STARTUP_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def startup_command():
+    """أمر تشغيل البرنامج تلقائياً مع بدء تشغيل ويندوز (سكربت أو exe)."""
+    if getattr(sys, "frozen", False):
+        return subprocess.list2cmdline([os.path.abspath(sys.executable), "--autostart"])
+    script = os.path.abspath(__file__)
+    py = os.path.abspath(sys.executable)
+    if IS_WIN:
+        cand = os.path.join(os.path.dirname(py), "pythonw.exe")
+        if os.path.isfile(cand):
+            py = cand
+    return subprocess.list2cmdline([py, script, "--autostart"])
+
+
+def startup_enabled():
+    """هل البرنامج مضاف حالياً إلى تشغيل ويندوز التلقائي؟"""
+    if not IS_WIN:
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _STARTUP_RUN_KEY, 0, winreg.KEY_READ) as k:
+            val, _ = winreg.QueryValueEx(k, STARTUP_REG_NAME)
+            return bool(str(val).strip())
+    except Exception:  # noqa
+        return False
+
+
+def set_startup_enabled(enable):
+    """إضافة/إزالة البرنامج من تشغيل ويندوز التلقائي. يرجع (نجح، رسالة خطأ)."""
+    if not IS_WIN:
+        return False, "التشغيل التلقائي مع ويندوز متاح على ويندوز فقط."
+    try:
+        import winreg
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _STARTUP_RUN_KEY, 0,
+                                winreg.KEY_SET_VALUE) as k:
+            if enable:
+                winreg.SetValueEx(k, STARTUP_REG_NAME, 0, winreg.REG_SZ, startup_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, STARTUP_REG_NAME)
+                except OSError:
+                    pass
+        return True, ""
+    except Exception as e:  # noqa
+        return False, str(e)
 
 
 def prepare_frozen_cuda():
@@ -2880,6 +2933,7 @@ class BaseTab(PFrame):
         self.proc2 = None  # عملية ثانية (الإرسال) في وضع البث المتصل
         self.extra_procs = []  # عمليات مساعدة (صوت منفصل + دمج)
         self.running = False
+        self._restore_running = False  # كانت تعمل قبل إغلاق البرنامج (لاستئنافها تلقائياً عند الفتح)
         self.endpoint = None
         self.stop_event = threading.Event()
         self.skip_event = threading.Event()
@@ -3051,18 +3105,34 @@ class BaseTab(PFrame):
         raise NotImplementedError
 
     # ---- التحكم
-    def start(self):
+    def start(self, quiet=False):
+        self._restore_running = False
         if self.running:
             return
         try:
             cfg = self.collect()
         except ValueError as e:
-            show_msg(self, "خطأ", str(e))
+            if quiet:
+                self.q.put(("log", f"تعذر بدء البث تلقائياً: {e}"))
+                try:
+                    self.app._note(f"تعذر استئناف «{self.ch_name}»: {e}")
+                except Exception:  # noqa
+                    pass
+            else:
+                show_msg(self, "خطأ", str(e))
             return
         ep = (cfg.s.ip, cfg.s.port)
         for t in self.app.tabs:
             if t is not self and t.running and t.endpoint == ep:
-                show_msg(self, "تعارض", f"قناة أخرى تبث حالياً على {ep[0]}:{ep[1]}\nغيّر البورت أو العنوان.")
+                msg = f"قناة أخرى تبث حالياً على {ep[0]}:{ep[1]}\nغيّر البورت أو العنوان."
+                if quiet:
+                    self.q.put(("log", "تعذر بدء البث تلقائياً: " + msg.replace("\n", " — ")))
+                    try:
+                        self.app._note(f"تعذر استئناف «{self.ch_name}»: تعارض بورت {ep[1]}")
+                    except Exception:  # noqa
+                        pass
+                else:
+                    show_msg(self, "تعارض", msg)
                 return
         self.endpoint = ep
         self.stop_event.clear()
@@ -3082,6 +3152,7 @@ class BaseTab(PFrame):
             self.q.put(("state", False))
 
     def stop(self):
+        self._restore_running = False
         self.stop_event.set()
         self.terminate_proc()
 
@@ -3143,6 +3214,10 @@ class BaseTab(PFrame):
         self.status_lbl.configure(text_color=OK_COLOR if r else MUTED)
         self.on_running_changed(r)
         self.app.refresh_title(self)
+        try:
+            self.app.schedule_autosave()
+        except Exception:  # noqa
+            pass
 
     def destroy(self):
         # إغلاق نافذة التعديلات إن كانت مفتوحة لهذه القناة
@@ -4084,6 +4159,9 @@ class PlaylistTab(BaseTab):
     SIDEBAR_H = 300
     SIDEBAR_MIN = 360
     SIDEBAR_MAX = 920
+    # متغيّرات حجم الخط: عدّلها لتكبير/تصغير الاسمين
+    SIDEBAR_NAME_FONT_SIZE = 16      # حجم خط اسم القائمة/القناة في مربع عرض القوائم الجانبي
+    ACTIVE_NAME_FONT_SIZE = 16       # حجم خط اسم القائمة التي تعمل أعلى مربع عرض المحتوى
 
     def build_options(self, parent):
         card = Card(parent, "قائمة الفيديوهات (تُشغَّل بالترتيب)")
@@ -4094,7 +4172,12 @@ class PlaylistTab(BaseTab):
         self.continuous = tk.BooleanVar(value=True)
         self.realtime = tk.BooleanVar(value=True)
         self._skip_dir = 1  # اتجاه زر التالي/السابق للقناة (1 = تالٍ، -1 = سابق)
-        self._side_w = self.SIDEBAR_W
+        # عرض الشريط الجانبي قيمة عامة واحدة مشتركة بين جميع قنوات قائمة التشغيل
+        try:
+            self._side_w = int(getattr(self.app, "playlist_sidebar_width", self.SIDEBAR_W))
+        except Exception:  # noqa
+            self._side_w = self.SIDEBAR_W
+        self._side_w = max(self.SIDEBAR_MIN, min(self.SIDEBAR_MAX, self._side_w))
         self._drag_x = None
         self._drag_w = 0
         self._panel_sig = None
@@ -4131,12 +4214,18 @@ class PlaylistTab(BaseTab):
         handle.bind("<Button-1>", self._drag_start)
         handle.bind("<B1-Motion>", self._drag_move)
         handle.bind("<ButtonRelease-1>", self._drag_end)
-        handle.bind("<Double-Button-1>", lambda e: self._set_sidebar_width(self.SIDEBAR_W))
+        handle.bind("<Double-Button-1>", lambda e: self._reset_sidebar_width())
 
         body = PFrame(main, fg_color="transparent")
         body.pack(side="left", fill="both", expand=True)
         lf = PFrame(body, fg_color=FIELD, border_color=BORDER, border_width=1, corner_radius=8)
         lf.pack(side="left", fill="both", expand=True)
+        # عنوان أعلى مربع محتوى القائمة: اسم القائمة التي تعمل الآن فقط
+        self.active_pl_var = tk.StringVar(value="—")
+        self.active_pl_lbl = lbl(lf, textvariable=self.active_pl_var, color=MUTED,
+                                 size=self.ACTIVE_NAME_FONT_SIZE, bold=True,
+                                 anchor="w", height=self.ACTIVE_NAME_FONT_SIZE + 14)
+        self.active_pl_lbl.pack(side="top", fill="x", padx=8, pady=(6, 2))
         # tk.Listbox الأصلي (سريع حتى مع مئات الملفات)
         self.lb = tk.Listbox(lf, height=8, selectmode="extended", activestyle="none", bg="#0a0a0d", fg=TEXT,
                              selectbackground=ACCENT, selectforeground="#ffffff", bd=0,
@@ -4196,9 +4285,9 @@ class PlaylistTab(BaseTab):
             except Exception:  # noqa
                 pass
 
-    def start(self):
+    def start(self, quiet=False):
         self._skip_dir = 1
-        super().start()
+        super().start(quiet=quiet)
 
     def destroy(self):
         # إزالة متتبّعات متغيرات هذه القناة قبل الحذف
@@ -4256,31 +4345,73 @@ class PlaylistTab(BaseTab):
             pass
         if getattr(self, "_drag_moved", False):
             self._drag_moved = False
-            # إعادة قصّ أسماء الملفات الطويلة حسب العرض الجديد (مرة واحدة بعد انتهاء السحب)
+            # إعادة قصّ أسماء الملفات الطويلة حسب العرض الجديد في جميع قنوات قائمة التشغيل
+            self._refresh_all_playlist_panels()
+            app = getattr(self, "app", None)
+            if app is not None:
+                try:
+                    app.schedule_autosave(400)
+                except Exception:  # noqa
+                    pass
+
+    def _reset_sidebar_width(self):
+        """إرجاع عرض الشريط الجانبي للافتراضي في جميع قنوات قائمة التشغيل."""
+        self._set_sidebar_width(self.SIDEBAR_W)
+        self._refresh_all_playlist_panels()
+        app = getattr(self, "app", None)
+        if app is not None:
             try:
-                self.refresh_channels_panel()
+                app.schedule_autosave(400)
             except Exception:  # noqa
                 pass
 
-    def _set_sidebar_width(self, w):
-        """تغيير عرض الشريط الجانبي مع حدود آمنة (يُحفظ مع الإعدادات)."""
+    def _refresh_all_playlist_panels(self):
+        app = getattr(self, "app", None)
+        for t in list(getattr(app, "tabs", []) or []):
+            if isinstance(t, PlaylistTab) and t is not self:
+                try:
+                    t.refresh_channels_panel()
+                except Exception:  # noqa
+                    pass
         try:
-            avail = int(self._main_box.winfo_width())
+            self.refresh_channels_panel()
         except Exception:  # noqa
-            avail = 0
-        max_w = self.SIDEBAR_MAX
-        if avail > 80:
-            max_w = min(max_w, max(self.SIDEBAR_MIN, avail - 280))
+            pass
+
+    def _set_sidebar_width(self, w, propagate=True, clamp_avail=True):
+        """تغيير عرض الشريط الجانبي (قيمة واحدة مشتركة تُطبَّق على جميع قنوات قائمة التشغيل)."""
         try:
             w = int(w)
         except (TypeError, ValueError):
             w = self.SIDEBAR_W
-        w = max(self.SIDEBAR_MIN, min(max_w, w))
+        lo, hi = self.SIDEBAR_MIN, self.SIDEBAR_MAX
+        if clamp_avail:
+            try:
+                avail = int(self._main_box.winfo_width())
+            except Exception:  # noqa
+                avail = 0
+            if avail > 80:
+                hi = min(hi, max(lo, avail - 280))
+        w = max(lo, min(hi, w))
         self._side_w = w
         try:
             self._side.configure(width=w)
         except Exception:  # noqa
             pass
+        app = getattr(self, "app", None)
+        if app is not None:
+            try:
+                app.playlist_sidebar_width = w
+            except Exception:  # noqa
+                pass
+            if propagate:
+                for t in list(getattr(app, "tabs", []) or []):
+                    if isinstance(t, PlaylistTab) and t is not self:
+                        try:
+                            # القيمة مشتركة سبق ضبط حدودها؛ لا نعيد تقييدها بعرض تبويب غير ظاهر
+                            t._set_sidebar_width(w, propagate=False, clamp_avail=False)
+                        except Exception:  # noqa
+                            pass
 
     def _notify_channel_changed(self, tab):
         """تحديث صفّ القناة tab فقط في الشريط الجانبي لكل تبويبات قائمة التشغيل الموجودة."""
@@ -4326,6 +4457,7 @@ class PlaylistTab(BaseTab):
         items = list(getattr(mgr, "items", []) or [])
         if tuple(id(t) for t in items) != self._panel_sig:
             return  # البنية تغيّرت؛ سيُعاد البناء عند العرض
+        self._update_active_playlist_header()
         if tab not in items:
             return
         idx = items.index(tab)
@@ -4374,8 +4506,10 @@ class PlaylistTab(BaseTab):
                     self._panel_rows.append(None)
             if not items:
                 lbl(self.ch_panel, "لا توجد قنوات — أضف قناة من الأعلى", MUTED, 11).pack(padx=6, pady=12)
+            self._update_active_playlist_header()
             return
         if not force_update:
+            self._update_active_playlist_header()
             return
         for i, (t, row) in enumerate(zip(items, self._panel_rows)):
             if row is None:
@@ -4385,35 +4519,37 @@ class PlaylistTab(BaseTab):
                 self._update_channel_row(i, t, row)
             except Exception:  # noqa
                 pass
+        self._update_active_playlist_header()
 
     def _make_channel_row(self, idx, tab):
-        """صف قناة مضغوط جدا (~نصف الارتفاع السابق): الاسم والأزرار في سطر، واسم الملف والبِتريت/المنفذ في سطر."""
+        """صف قناة مضغوط: الاسم (بخط أكبر وواضح) وبجانبه اسم الملف العامل، والأزرار في سطر، والمعلومات في سطر."""
         row = PFrame(self.ch_panel, fg_color=FIELD, corner_radius=5)
-        row.pack(fill="x", padx=2, pady=1)
+        row.pack(fill="x", padx=2, pady=2)
         head = PFrame(row, fg_color="transparent")
-        head.pack(fill="x", padx=5, pady=(0, 0))
-        name = PLabel(head, text="", text_color=TEXT, font=font(10, True), anchor="w",
-                            justify="left", cursor="hand2", height=17)
-        name.pack(side="left", padx=(0, 3))
+        head.pack(fill="x", padx=6, pady=(2, 0))
+        name = PLabel(head, text="", text_color=TEXT, font=font(self.SIDEBAR_NAME_FONT_SIZE, True), anchor="w",
+                            justify="left", cursor="hand2", height=self.SIDEBAR_NAME_FONT_SIZE + 12)
+        name.pack(side="left", padx=(0, 6))
         name.bind("<Button-1>", lambda e, t=tab: self._select_channel(t))
-        b_next = btn(head, "⏭", lambda t=tab: self._channel_skip(t, 1), "neutral", width=26, height=19,
+        b_next = btn(head, "⏭", lambda t=tab: self._channel_skip(t, 1), "neutral", width=28, height=21,
                      state="disabled")
-        b_next.configure(font=font(9), corner_radius=4)
+        b_next.configure(font=font(10), corner_radius=4)
         b_next.pack(side="right", padx=0)
-        b_prev = btn(head, "⏮", lambda t=tab: self._channel_skip(t, -1), "neutral", width=26, height=19,
+        b_prev = btn(head, "⏮", lambda t=tab: self._channel_skip(t, -1), "neutral", width=28, height=21,
                      state="disabled")
-        b_prev.configure(font=font(9), corner_radius=4)
+        b_prev.configure(font=font(10), corner_radius=4)
         b_prev.pack(side="right", padx=0)
-        b_toggle = btn(head, "▶ تشغيل", lambda t=tab: self._toggle_channel(t), "green", width=70, height=19)
-        b_toggle.configure(font=font(9, True), corner_radius=4)
+        b_toggle = btn(head, "▶ تشغيل", lambda t=tab: self._toggle_channel(t), "green", width=76, height=21)
+        b_toggle.configure(font=font(10, True), corner_radius=4)
         b_toggle.pack(side="right", padx=(3, 1))
+        # اسم الملف الذي يعمل الآن بجانب اسم القائمة (بخط أكبر وأوضح)
+        file_lbl = PLabel(head, text="📄 —", text_color=MUTED, font=font(11), anchor="w", justify="left",
+                          height=self.SIDEBAR_NAME_FONT_SIZE + 12)
+        file_lbl.pack(side="left", padx=(2, 4), fill="x", expand=True)
         tail = PFrame(row, fg_color="transparent")
-        tail.pack(fill="x", padx=6, pady=(0, 1))
+        tail.pack(fill="x", padx=7, pady=(0, 2))
         info = PLabel(tail, text="", text_color=MUTED, font=font(9), anchor="e", justify="right", height=17)
         info.pack(side="right", padx=(5, 0))
-        file_lbl = PLabel(tail, text="📄 —", text_color=MUTED, font=font(9), anchor="w", justify="left",
-                                height=17)
-        file_lbl.pack(side="left")
         return {"name": name, "toggle": b_toggle, "prev": b_prev, "next": b_next,
                 "file": file_lbl, "info": info, "_sig": None}
 
@@ -4441,10 +4577,10 @@ class PlaylistTab(BaseTab):
             now = str(tab.now_var.get() or "").strip()
         except Exception:  # noqa
             now = ""
+        name_px = len(name_text) * (self.SIDEBAR_NAME_FONT_SIZE * 0.66) + 16
         if now and now != "—":
-            info_px = len(info_text) * 5.4 + 10
-            avail = (getattr(self, "_side_w", self.SIDEBAR_W) - 18) - info_px
-            limit = max(12, min(90, int(avail / 6.0)))
+            avail = (getattr(self, "_side_w", self.SIDEBAR_W) - 22) - 142 - name_px
+            limit = max(10, min(70, int(avail / 6.8)))
             file_text = "📄 " + short_file(now, limit)
             file_col = OK_COLOR if running else MUTED
         else:
@@ -4454,7 +4590,7 @@ class PlaylistTab(BaseTab):
         if row.get("_sig") == sig:
             return  # لا تغيير في هذه القناة
         row["_sig"] = sig
-        row["name"].configure(text=name_text)
+        row["name"].configure(text=name_text, text_color=OK_COLOR if running else TEXT)
         b = row["toggle"]
         if running:
             b.configure(text="■ إيقاف", fg_color=RED, hover_color=RED_H)
@@ -4463,8 +4599,18 @@ class PlaylistTab(BaseTab):
         st = "normal" if running else "disabled"
         row["prev"].configure(state=st)
         row["next"].configure(state=st)
-        row["file"].configure(text=file_text, text_color=file_col)
+        row["file"].configure(text=file_text, text_color=file_col,
+                              font=font(11, running and bool(now and now != "—")))
         row["info"].configure(text=info_text)
+
+    def _update_active_playlist_header(self):
+        """يعرض أعلى مربع المحتوى اسم القائمة (القناة) المعروضة نفسها فقط، بلا شروط تشغيل."""
+        try:
+            nm = str(getattr(self, "ch_name", "") or "").strip()
+            self.active_pl_var.set(nm or "—")
+            self.active_pl_lbl.configure(text_color=OK_COLOR if getattr(self, "running", False) else TEXT)
+        except Exception:  # noqa
+            pass
 
     def _toggle_channel(self, tab):
         """زر التشغيل/الإيقاف لقناة في الشريط الجانبي."""
@@ -4485,7 +4631,26 @@ class PlaylistTab(BaseTab):
         """النقر على اسم القناة يحددها في مدير القنوات لتعديل ملفاتها وإعداداتها."""
         mgr = getattr(self, "manager", None)
         if mgr is not None and tab in mgr.items:
+            if tab is mgr.current:
+                return  # القناة محددة أصلاً: لا إعادة رسم/تفريش للصفحة
             mgr.select(mgr.items.index(tab))
+
+    def _sidebar_yview(self):
+        """موضع تمرير قائمة قنوات قائمة التشغيل الحالي (0..1)."""
+        try:
+            return float(self.ch_panel._canvas.yview()[0])
+        except Exception:  # noqa
+            return None
+
+    def _scroll_sidebar_to(self, y):
+        """تطبيق موضع تمرير مشترك على قائمة قنوات قائمة التشغيل."""
+        if y is None:
+            return
+        try:
+            y = max(0.0, min(1.0, float(y)))
+            self.ch_panel._canvas.yview_moveto(y)
+        except Exception:  # noqa
+            pass
 
     def add_files(self):
         types = [("ملفات الفيديو", " ".join("*" + e for e in VIDEO_EXTS)), ("كل الملفات", "*.*")]
@@ -4558,8 +4723,9 @@ class PlaylistTab(BaseTab):
         except Exception:  # noqa
             files = []
         d = super().extra_settings()
-        d.update({"files": files,
-                  "sidebar_width": int(getattr(self, "_side_w", self.SIDEBAR_W))})
+        d.update({"files": files})
+        # ملاحظة: عرض الشريط الجانبي (sidebar_width) قيمة عامة واحدة تُحفظ في إعدادات البرنامج
+        # تحت المفتاح playlist_sidebar_width وليس منفصلاً لكل قناة.
         return d
 
     def apply_extra_settings(self, data):
@@ -4574,12 +4740,6 @@ class PlaylistTab(BaseTab):
                         self.lb.insert("end", f)
         except Exception:  # noqa
             pass
-        w = data.get("sidebar_width")
-        if isinstance(w, (int, float)) and not isinstance(w, bool):
-            try:
-                self._set_sidebar_width(w)
-            except Exception:  # noqa
-                pass
         try:
             self._notify_channel_changed(self)
         except Exception:  # noqa
@@ -5839,13 +5999,13 @@ class CensorTab(BaseTab):
         ent(o1, self.edge_soft, 3).pack(side="left")
         lbl(o1, "تخفيف توهّج التمويه %:", MUTED, 12).pack(side="left", padx=(10, 4))
         ent(o1, self.glow_cut, 4).pack(side="left")
-        lbl(o1, "لغات OCR:", MUTED, 12).pack(side="left", padx=(12, 4))
-        ent(o1, self.langs, 8).pack(side="left")
 
         o2 = PFrame(box, fg_color="transparent")
         o2.pack(fill="x", pady=2)
         chk(o2, "تشغيل OCR", self.ocr_enabled).pack(side="left", padx=(8, 10))
-        lbl(o2, "تشغيل OCR كل (إطارات):", MUTED, 12).pack(side="left", padx=(8, 4))
+        lbl(o2, "لغات OCR:", MUTED, 12).pack(side="left", padx=(8, 4))
+        ent(o2, self.langs, 8).pack(side="left")
+        lbl(o2, "تشغيل OCR كل (إطارات):", MUTED, 12).pack(side="left", padx=(12, 4))
         ent(o2, self.ocr_every, 4).pack(side="left")
         lbl(o2, "حد الثقة:", MUTED, 12).pack(side="left", padx=(12, 4))
         ent(o2, self.min_conf, 4).pack(side="left")
@@ -7127,7 +7287,8 @@ class CensorTab(BaseTab):
         الصندوق نفسه (النص + الهامش) يُمَوَّه بالكامل 100%، والتدرّج يمتد للخارج فقط بمقدار
         «نعومة الحواف» (px)، فلا يغطي التمويه مساحة أكبر من الكلام ولا تظهر حدود مستطيلة حادة.
         لأحجام النواة الكبيرة يُنفَّذ التمويه على نسخة مصغّرة ثم يُعاد تكبيرها خطياً (نفس النتيجة
-        البصرية الناعمة ولكن أسرع بنحو 8-12 مرة لمنع تقطّع الفيديو على المعالج)."""
+        البصرية الناعمة ولكن أسرع بنحو 8-12 مرة لمنع تقطّع الفيديو على المعالج).
+        يمكن تصغير/تكبير صندوق التمويه حول مركزه بنسبتين مستقلتين للعرض والارتفاع (100 = دون تغيير)."""
         import numpy as np
         k = cfg.kernel
         st = max(1, min(100, int(getattr(cfg, "blur_strength", 100) or 100)))
@@ -8088,30 +8249,21 @@ class ChannelManager(PFrame):
 
         self.body = PFrame(self, fg_color=BG, corner_radius=0)
         self.body.pack(fill="both", expand=True)
-        self.add()
 
     def on_pick(self, value):
         if value in self.names:
             self.select(self.names.index(value))
 
-    def add(self):
+    def add(self, quiet=False):
         self.counter += 1
         tab = self.cls(self.body, self.app, port=self.app.next_port(),
                        name=f"{self.cls.LABEL} {self.counter}")
         tab.manager = self
         self.items.append(tab)
         self.app.tabs.append(tab)
-        self.select(len(self.items) - 1)
-
-    def select(self, idx):
-        if self.current is not None:
-            self.current.pack_forget()
-        if 0 <= idx < len(self.items):
-            self.current = self.items[idx]
-            self.current.pack(fill="both", expand=True)
-        else:
-            self.current = None
-        self.refresh()
+        if not quiet:
+            self.select(len(self.items) - 1)
+        return tab
 
     def delete(self):
         tab = self.current
@@ -8145,13 +8297,69 @@ class ChannelManager(PFrame):
                 except Exception:  # noqa
                     pass
 
-    def refresh(self):
+    def _sync_combo(self):
+        """تحديث أسماء القنوات في القائمة العلوية فقط (بدون لمس الصفحة/القنوات)."""
         self.names = [f"{i + 1}. {'● ' if t.running else ''}{t.ch_name}" for i, t in enumerate(self.items)]
         self.combo.configure(values=self.names)
         if self.current in self.items:
             self.combo.set(self.names[self.items.index(self.current)])
         else:
             self.combo.set("")
+
+    def select(self, idx):
+        valid = 0 <= idx < len(self.items)
+        new = self.items[idx] if valid else None
+        old = self.current
+        if new is old and new is not None:
+            # نفس القناة المختارة: لا نعيد pack/refresh للصفحة إطلاقاً
+            self._sync_combo()
+            return
+        # حفظ موضع تمرير الصفحة كاملة قبل التبديل لاستعادته بعد إعادة ترتيب القناة
+        page_scroll = self.master if isinstance(self.master, PScrollFrame) else None
+        y_page = None
+        if page_scroll is not None:
+            try:
+                y_page = float(page_scroll._canvas.yview()[0])
+            except Exception:  # noqa
+                y_page = None
+        # حفظ موضع تمرير قائمة قنوات قائمة التشغيل كقيمة مشتركة بين القنوات
+        if isinstance(old, PlaylistTab):
+            y_side = old._sidebar_yview()
+            if y_side is not None:
+                try:
+                    self.app.playlist_sidebar_yview = y_side
+                except Exception:  # noqa
+                    pass
+        if old is not None:
+            old.pack_forget()
+        self.current = new
+        if new is not None:
+            new.pack(fill="both", expand=True)
+        self.refresh()
+        # استعادة مواضع التمرير (الصفحة + قائمة قنوات قائمة التشغيل) بعد إعادة الترتيب
+        def restore_scroll():
+            try:
+                if y_page is not None and page_scroll is not None and page_scroll.winfo_exists():
+                    page_scroll._canvas.yview_moveto(y_page)
+            except Exception:  # noqa
+                pass
+            if isinstance(new, PlaylistTab):
+                try:
+                    new._scroll_sidebar_to(getattr(self.app, "playlist_sidebar_yview", 0.0))
+                except Exception:  # noqa
+                    pass
+        try:
+            self.update_idletasks()
+        except Exception:  # noqa
+            pass
+        restore_scroll()
+        try:
+            self.after_idle(restore_scroll)
+        except Exception:  # noqa
+            pass
+
+    def refresh(self):
+        self._sync_combo()
         # صفحة قائمة التشغيل: مزامنة هيكلية فقط عند تبديل القناة/التسمية (بدون تحديث كل الصفوف)
         fn = getattr(self.current, "sync_channels_panel", None) if self.current is not None else None
         if callable(fn):
@@ -8472,9 +8680,10 @@ class SetupDialog(PToplevel):
 # النافذة الرئيسية
 # ----------------------------------------------------------------------------
 class App(PTk):
-    def __init__(self):
+    def __init__(self, autostart=False):
         super().__init__()
-        self.title("برنامج بث الفيديو عبر UDP  (ffmpeg + yt-dlp)")
+        self._launched_autostart = bool(autostart)
+        self.title("CensorStream")
         try:
             ico = os.path.join(resource_dir(), "app.ico")
             if os.path.isfile(ico):
@@ -8491,32 +8700,28 @@ class App(PTk):
         self.managers = {}  # مفاتيح الصفحات -> ChannelManager (لحفظ/استرجاع الإعدادات)
 
         self.tabs = []  # كل القنوات من كل الصفحات
+        # عرض الشريط الجانبي بين مربع القوائم ومربع المحتوى: قيمة عامة واحدة لكل قنوات قائمة التشغيل
+        self.playlist_sidebar_width = PlaylistTab.SIDEBAR_W
+        # موضع تمرير قائمة قنوات قائمة التشغيل: مشترك/محفوظ عند تبديل القنوات لتفادي القفز للأعلى
+        self.playlist_sidebar_yview = 0.0
         self.ffmpeg = tk.StringVar(value=find_tool("ffmpeg"))
         self.ytdlp = tk.StringVar(value=find_tool("yt-dlp"))
         self.count_var = tk.StringVar(value="القنوات العاملة: 0")
-
-        top = Card(self, "الأدوات")
-        top.pack(fill="x", padx=12, pady=(10, 4))
-        b = top.body
-        for r, (label, var) in enumerate((("مسار ffmpeg", self.ffmpeg), ("مسار yt-dlp", self.ytdlp))):
-            lbl(b, label, MUTED, 12).grid(row=r, column=0, sticky="e", padx=(8, 6), pady=3)
-            ent(b, var, 40).grid(row=r, column=1, sticky="ew", pady=3)
-            btn(b, "استعراض", lambda v=var: self.browse(v), "neutral", width=90).grid(row=r, column=2, padx=6)
-        btn(b, "فحص الأدوات", self.check_tools, "primary", width=130).grid(row=0, column=3, padx=8, pady=(0, 2))
-        btn(b, "تحديث / تثبيت المتطلبات", self.open_setup, "green", width=130).grid(row=1, column=3, padx=8)
-        save_col = PFrame(b, fg_color="transparent")
-        save_col.grid(row=0, column=4, rowspan=2, padx=(2, 8), sticky="ns")
-        btn(save_col, "حفظ الإعدادات", lambda: self.save_settings(show_note=True),
-            "primary", width=140).pack(pady=(0, 3))
-        btn(save_col, "استرجاع الافتراضيات", self.reset_defaults, "neutral", width=140).pack()
-        b.columnconfigure(1, weight=1)
+        # خيارات التشغيل التلقائي: استئناف القنوات التي كانت تعمل عند فتح البرنامج، والتشغيل مع ويندوز
+        self.resume_streams = tk.BooleanVar(value=True)
+        self.startup_var = tk.BooleanVar(value=startup_enabled())
+        self._closing = False
+        self._autosave_job = None
+        self._autosave_timer = None
+        self._resume_job = None
+        self._build_menubar()
 
         self.tv = PTabview(
             self, fg_color=BG, corner_radius=12, border_width=0,
             segmented_button_fg_color=CARD, segmented_button_selected_color=ACCENT,
             segmented_button_selected_hover_color=ACCENT_H, segmented_button_unselected_color=CARD,
             segmented_button_unselected_hover_color="#1c1c22", text_color="#ffffff")
-        self.tv.pack(fill="both", expand=True, padx=8, pady=2)
+        self.tv.pack(fill="both", expand=True, padx=8, pady=(4, 2))
         try:
             self.tv.set_font(font(14, True))
         except Exception:  # noqa
@@ -8547,6 +8752,109 @@ class App(PTk):
             self.load_settings(show_note=True)
         except Exception:  # noqa
             pass
+        # الصفحات التي لا تحتوي قنوات محفوظة (أول تشغيل / بلا إعدادات): قناة افتراضية واحدة فقط
+        added = False
+        for mgr in self.managers.values():
+            if not mgr.items:
+                try:
+                    mgr.add()
+                    added = True
+                except Exception:  # noqa
+                    pass
+        if added:
+            self.update_count()
+        self._start_periodic_autosave()
+
+    def _build_menubar(self):
+        # شريط قوائم مخصص أعلى النافذة: مساحة ضغط أكبر (ارتفاع أعلى) مع إبقاء حجم المحتوى صغيراً كما كان
+        bar = PFrame(self, fg_color=CARD, height=32)
+        bar.pack(side="top", fill="x")
+        bar.pack_propagate(False)
+        btn_font = tkfont.nametofont("TkMenuFont")
+
+        def make_btn(text):
+            b = tk.Menubutton(
+                bar, text=text, indicatoron=0,
+                bg=CARD, fg=TEXT, activebackground=ACCENT, activeforeground="#ffffff",
+                bd=0, relief="flat", highlightthickness=0, cursor="hand2",
+                font=btn_font, padx=sc(14), pady=sc(6), anchor="center"
+            )
+            b.pack(side="left", fill="y", padx=(sc(4), 0))
+            return b
+
+        self.menu_file_btn = make_btn("ملف")
+        self.menu_run_btn = make_btn("التشغيل")
+        # القائمة يجب أن تكون ابنة لزر القائمة نفسه (شرط tk::MbPost على ويندوز)
+        m_file = tk.Menu(self.menu_file_btn, tearoff=0)
+        m_run = tk.Menu(self.menu_run_btn, tearoff=0)
+        self.menu_file_btn.configure(menu=m_file)
+        self.menu_run_btn.configure(menu=m_run)
+
+        m_file.add_command(label="خروج", command=self.on_close)
+
+        # مسارات الأدوات (تُحدَّث عناوينها عند فتح القائمة لعرض المسار الحالي)
+        self._mi_ffmpeg = 0
+        m_run.add_command(label="مسار ffmpeg...", command=lambda: self.browse(self.ffmpeg))
+        self._mi_ytdlp = 1
+        m_run.add_command(label="مسار yt-dlp...", command=lambda: self.browse(self.ytdlp))
+        m_run.add_separator()
+        m_run.add_command(label="فحص الأدوات", command=self.check_tools)
+        m_run.add_command(label="تحديث / تثبيت المتطلبات", command=self.open_setup)
+        m_run.add_separator()
+        m_run.add_checkbutton(label="استئناف القنوات التي كانت تعمل عند بدء البرنامج",
+                              variable=self.resume_streams, command=self._on_resume_toggle)
+        m_run.add_checkbutton(label="تشغيل البرنامج تلقائياً مع بدء تشغيل ويندوز",
+                              variable=self.startup_var, command=self._on_startup_toggle)
+        m_run.add_separator()
+        m_run.add_command(label="حفظ الإعدادات الآن", command=lambda: self.save_settings(show_note=True))
+        m_run.add_command(label="استيراد الإعدادات من ملف...", command=self.import_settings)
+        m_run.add_command(label="استرجاع الإعدادات الافتراضية", command=self.reset_defaults)
+        m_run.add_separator()
+        m_run.add_command(label="إيقاف كل البثوث", command=self.stop_all)
+        m_run.configure(postcommand=self._refresh_run_menu)
+
+        self.menubar_bar = bar
+        self._menubar_line = PFrame(self, fg_color=BORDER, height=1)
+        self._menubar_line.pack(side="top", fill="x")
+        self.menubar = bar
+        self.menu_file = m_file
+        self.menu_run = m_run
+        self._refresh_run_menu()
+
+    def _refresh_run_menu(self):
+        """يعرض المسارات الحالية لـ ffmpeg و yt-dlp في عنصري قائمة التشغيل."""
+        for idx, var, name in ((self._mi_ffmpeg, self.ffmpeg, "ffmpeg"),
+                               (self._mi_ytdlp, self.ytdlp, "yt-dlp")):
+            p = (var.get() or "").strip()
+            if len(p) > 55:
+                p = "…" + p[-54:]
+            try:
+                self.menu_run.entryconfigure(
+                    idx, label=f"مسار {name}: {p or 'غير محدد'}  (تغيير…)")
+            except Exception:  # noqa
+                pass
+
+    def _on_resume_toggle(self):
+        if self.resume_streams.get():
+            self._note("✓ سيتم استئناف القنوات التي كانت تعمل عند فتح البرنامج")
+        else:
+            self._note("تم تعطيل استئناف القنوات تلقائياً عند فتح البرنامج")
+        self.schedule_autosave(100)
+
+    def _on_startup_toggle(self):
+        want = bool(self.startup_var.get())
+        ok, err = set_startup_enabled(want)
+        if not ok:
+            try:
+                self.startup_var.set(not want)
+            except Exception:  # noqa
+                pass
+            show_msg(self, "التشغيل التلقائي", f"تعذر تعديل إعداد التشغيل التلقائي:\n{err}")
+            return
+        if want:
+            self._note("✓ سيبدأ البرنامج تلقائياً مع تشغيل ويندوز بنفس الإعدادات والقنوات العاملة")
+        else:
+            self._note("تم إلغاء تشغيل البرنامج تلقائياً مع ويندوز")
 
     def next_port(self):
         used = set()
@@ -8626,6 +8934,105 @@ class App(PTk):
         except Exception:  # noqa
             pass
 
+    def _cancel_autosave(self):
+        job = getattr(self, "_autosave_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:  # noqa
+                pass
+            self._autosave_job = None
+
+    def schedule_autosave(self, delay=400):
+        """حفظ تلقائي مؤجّل بعد تغيّر حالة القنوات/الإعدادات (حماية من الإغلاق المفاجئ أو انقطاع الكهرباء)."""
+        if getattr(self, "_closing", False):
+            return
+        self._cancel_autosave()
+        try:
+            self._autosave_job = self.after(delay, self._autosave_now)
+        except Exception:  # noqa
+            self._autosave_job = None
+
+    def _autosave_now(self):
+        self._autosave_job = None
+        if getattr(self, "_closing", False):
+            return
+        try:
+            self.save_settings(show_note=False)
+        except Exception:  # noqa
+            pass
+
+    def _start_periodic_autosave(self):
+        if getattr(self, "_closing", False) or getattr(self, "_autosave_timer", None) is not None:
+            return
+        try:
+            self._autosave_timer = self.after(20000, self._periodic_autosave)
+        except Exception:  # noqa
+            self._autosave_timer = None
+
+    def _periodic_autosave(self):
+        self._autosave_timer = None
+        if getattr(self, "_closing", False):
+            return
+        if getattr(self, "_autosave_job", None) is None:
+            try:
+                self.save_settings(show_note=False)
+            except Exception:  # noqa
+                pass
+        self._start_periodic_autosave()
+
+    def _cancel_resume(self):
+        job = getattr(self, "_resume_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:  # noqa
+                pass
+            self._resume_job = None
+
+    def _schedule_resume(self, initial=False):
+        self._cancel_resume()
+        if not self.resume_streams.get():
+            for t in self.tabs:
+                t._restore_running = False
+            return
+        if not any(getattr(t, "_restore_running", False) for t in self.tabs):
+            return
+        delay = 3000 if (initial and self._launched_autostart) else 800
+        try:
+            self._resume_job = self.after(delay, self._resume_running_channels)
+        except Exception:  # noqa
+            self._resume_job = None
+
+    def _resume_running_channels(self):
+        """يعيد تشغيل القنوات التي كانت تعمل قبل إغلاق البرنامج (بعد استرجاع الإعدادات)."""
+        self._resume_job = None
+        if getattr(self, "_closing", False):
+            return
+        if not self.resume_streams.get():
+            for t in self.tabs:
+                t._restore_running = False
+            return
+        started = 0
+        for t in list(self.tabs):
+            if not getattr(t, "_restore_running", False):
+                continue
+            t._restore_running = False
+            if t.running:
+                continue
+            try:
+                t.start(quiet=True)
+            except Exception as e:  # noqa
+                try:
+                    t.q.put(("log", f"تعذر استئناف القناة تلقائياً: {e}"))
+                except Exception:  # noqa
+                    pass
+                continue
+            if t.running:
+                started += 1
+        if started:
+            self._note(f"✓ تم استئناف {started} قناة كانت تعمل قبل إغلاق البرنامج")
+
     @staticmethod
     def _var_values(obj, exclude=()):
         """يقرأ كل متغيرات tk.Variable المخزّنة على الكائن (نصوص/بوليان) كقاموس JSON."""
@@ -8687,6 +9094,7 @@ class App(PTk):
             extra = {}
         return {
             "name": tab.ch_name,
+            "running": bool(getattr(tab, "running", False)),
             "vars": self._var_values(tab, exclude=("status_var", "stat_var", "now_var", "combo_var")),
             "settings": {
                 "vars": self._var_values(tab.settings.v),
@@ -8707,6 +9115,7 @@ class App(PTk):
             if "extra" in st:
                 tab.settings.extra.set(str(st.get("extra") or ""))
             tab.apply_extra_settings(ch.get("extra") or {})
+            tab._restore_running = bool(ch.get("running", False))
         except Exception:  # noqa
             pass
 
@@ -8723,18 +9132,25 @@ class App(PTk):
             "tab": self.tv.get(),
             "tools": {"ffmpeg": self.ffmpeg.get().strip(), "ytdlp": self.ytdlp.get().strip()},
             "geometry": self.geometry(),
+            "resume_running": bool(self.resume_streams.get()),
+            "playlist_sidebar_width": int(getattr(self, "playlist_sidebar_width", PlaylistTab.SIDEBAR_W)),
             "pages": pages,
         }
+
+    def _write_settings_file(self, data):
+        """كتابة آمنة لبيانات الإعدادات إلى settings.json (ملف مؤقت ثم استبدال)."""
+        path = settings_path()
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
 
     def save_settings(self, show_note=True):
         """يحفظ كل إعدادات الواجهة والقنوات (والقنوات نفسها) في settings.json."""
         path = settings_path()
         try:
             data = self._collect_settings()
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=1)
-            os.replace(tmp, path)
+            self._write_settings_file(data)
         except Exception as e:  # noqa
             if show_note:
                 show_msg(self, "حفظ الإعدادات", f"تعذر حفظ الإعدادات:\n{e}")
@@ -8770,15 +9186,15 @@ class App(PTk):
             pass
 
     def _rebuild_channels(self, mgr, chans):
-        """يعيد إنشاء قنوات صفحة من بيانات محفوظة (بنفس الأعداد/الأسماء/الإعدادات)."""
+        """يعيد إنشاء قنوات صفحة من بيانات محفوظة (بنفس الأعداد/الأسماء/الإعدادات) دفعة واحدة وبلا إعادة بناء متكررة للقوائم."""
         self._clear_manager(mgr)
         for ch in chans:
             if not isinstance(ch, dict):
                 continue
-            mgr.add()
+            mgr.add(quiet=True)
             self._apply_channel_state(mgr.items[-1], ch)
         if not mgr.items:
-            mgr.add()
+            mgr.add(quiet=True)
         mgr.refresh()
 
     def load_settings(self, show_note=True):
@@ -8787,7 +9203,7 @@ class App(PTk):
         if not os.path.isfile(path):
             return False
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
             if not isinstance(data, dict):
                 return False
@@ -8795,11 +9211,69 @@ class App(PTk):
             if show_note:
                 self._note("⚠ تعذر قراءة ملف الإعدادات؛ تم استخدام الإعدادات الافتراضية")
             return False
+        return self._apply_settings_data(data, show_note=show_note,
+                                         source_name=os.path.basename(path), initial=True)
+
+    @staticmethod
+    def _extract_playlist_sidebar_width(data):
+        """استخراج عرض الشريط الجانبي الموحّد؛ مع ترقية القيمة القديمة المحفوظة منفصلة داخل قنوات قائمة التشغيل."""
+        if not isinstance(data, dict):
+            return None
+        w = data.get("playlist_sidebar_width")
+        if isinstance(w, (int, float)) and not isinstance(w, bool):
+            return w
+        # توافق مع الإعدادات القديمة: كان العرض يُحفظ منفصلاً لكل قناة تحت extra.sidebar_width
+        pages = data.get("pages")
+        pl = pages.get("playlist") if isinstance(pages, dict) else None
+        chans = pl.get("channels") if isinstance(pl, dict) else None
+        if isinstance(chans, list):
+            for ch in chans:
+                ex = ch.get("extra") if isinstance(ch, dict) else None
+                old = ex.get("sidebar_width") if isinstance(ex, dict) else None
+                if isinstance(old, (int, float)) and not isinstance(old, bool):
+                    return old
+        return None
+
+    def _apply_playlist_sidebar_width(self, w, refresh=True):
+        """تطبيق عرض الشريط الجانبي الموحّد على جميع قنوات قائمة التشغيل."""
+        try:
+            w = int(w)
+        except (TypeError, ValueError):
+            w = PlaylistTab.SIDEBAR_W
+        w = max(PlaylistTab.SIDEBAR_MIN, min(PlaylistTab.SIDEBAR_MAX, w))
+        self.playlist_sidebar_width = w
+        for t in list(getattr(self, "tabs", []) or []):
+            if isinstance(t, PlaylistTab):
+                try:
+                    t._set_sidebar_width(w, propagate=False, clamp_avail=False)
+                except Exception:  # noqa
+                    pass
+        if refresh:
+            self._refresh_playlist_panels()
+        return w
+
+    def _refresh_playlist_panels(self):
+        """تحديث قصّ الأسماء في مربعات قوائم كل قنوات قائمة التشغيل بعد تغيير العرض."""
+        for t in list(getattr(self, "tabs", []) or []):
+            if isinstance(t, PlaylistTab):
+                try:
+                    t.refresh_channels_panel()
+                except Exception:  # noqa
+                    pass
+
+    def _apply_settings_data(self, data, show_note=True, source_name="", initial=True, reset_missing=False):
+        """يطبّق قاموس إعدادات على الواجهة الحالية (يُستخدم عند التحميل والاستيراد)."""
+        # خيار استئناف القنوات التي كانت تعمل عند فتح البرنامج
+        if "resume_running" in data:
+            try:
+                self.resume_streams.set(bool(data.get("resume_running")))
+            except Exception:  # noqa
+                pass
 
         # الأدوات
         tools = data.get("tools") or {}
         if isinstance(tools, dict):
-            for var, key in ((self.ffmpeg, "ffmpeg"), (self.ytdlp, "ytdlp")):
+            for var, key in ((self.ffmpeg, "ffmpeg"), (self.ytdlp, "yt-dlp")):
                 saved = str(tools.get(key) or "").strip()
                 if saved and (tool_exists(saved) or saved == find_tool(key)):
                     var.set(saved)
@@ -8825,14 +9299,26 @@ class App(PTk):
                 pass
 
         # الصفحات والقنوات
+        # عرض الشريط الجانبي المشترك (قبل إعادة بناء القنوات كي ترثه القنوات الجديدة)
+        try:
+            self.playlist_sidebar_yview = 0.0
+        except Exception:  # noqa
+            pass
+        w_side = self._extract_playlist_sidebar_width(data)
+        if w_side is not None:
+            self._apply_playlist_sidebar_width(w_side, refresh=False)
+        elif reset_missing:
+            self._apply_playlist_sidebar_width(PlaylistTab.SIDEBAR_W, refresh=False)
         pages = data.get("pages") or {}
         if isinstance(pages, dict):
             for key, mgr in self.managers.items():
                 pg = pages.get(key)
-                if not isinstance(pg, dict):
-                    continue
-                chans = pg.get("channels")
+                chans = pg.get("channels") if isinstance(pg, dict) else None
                 if not isinstance(chans, list) or not chans:
+                    if reset_missing:
+                        self._clear_manager(mgr)
+                        mgr.add()
+                        mgr.refresh()
                     continue
                 self._rebuild_channels(mgr, chans)
                 try:
@@ -8840,10 +9326,53 @@ class App(PTk):
                 except (TypeError, ValueError):
                     cur = 0
                 mgr.select(cur if 0 <= cur < len(mgr.items) else 0)
+        self._refresh_playlist_panels()
         self.update_count()
+        self._schedule_resume(initial=initial)
         if show_note:
-            self._note(f"✓ تم استرجاع الإعدادات المحفوظة ({os.path.basename(path)})")
+            self._note(f"✓ تم استرجاع الإعدادات المحفوظة ({source_name})")
         return True
+
+    def import_settings(self):
+        """استيراد إعدادات محفوظة مسبقاً (نسخة احتياطية) من ملف JSON وتطبيقها."""
+        path = filedialog.askopenfilename(
+            title="استيراد الإعدادات",
+            filetypes=[("ملفات الإعدادات (*.json)", "*.json"), ("كل الملفات", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+        except Exception as e:  # noqa
+            show_msg(self, "استيراد الإعدادات", f"تعذر قراءة الملف:\n{e}")
+            return
+        if not isinstance(data, dict) or not isinstance(data.get("pages"), dict):
+            show_msg(self, "استيراد الإعدادات",
+                     "الملف المختار لا يحتوي إعدادات صالحة للبرنامج (لا يوجد قسم pages).")
+            return
+        msg = ("سيتم استبدال الإعدادات والقنوات الحالية بمحتوى الملف المختار:\n"
+               f"{os.path.basename(path)}\n\n"
+               "سيتم إيقاف البثوث الحالية وتحميل القنوات والإعدادات من الملف. هل تريد المتابعة؟")
+        if not ask_yes_no(self, "استيراد الإعدادات", msg):
+            return
+        self._cancel_resume()
+        self._cancel_autosave()
+        self.stop_all()
+        self._cancel_autosave()
+        # نسخة احتياطية من الإعدادات الحالية قبل الاستبدال
+        cur = settings_path()
+        if os.path.isfile(cur):
+            try:
+                shutil.copyfile(cur, cur + ".bak")
+            except Exception:  # noqa
+                pass
+        self._apply_settings_data(data, show_note=False, initial=False, reset_missing=True)
+        try:
+            self._write_settings_file(data)
+        except Exception as e:  # noqa
+            show_msg(self, "استيراد الإعدادات", f"تم تطبيق الإعدادات لكن تعذر حفظها:\n{e}")
+            return
+        self._note(f"✓ تم استيراد الإعدادات من {os.path.basename(path)}")
 
     def reset_defaults(self):
         """يرجع كل إعدادات البرنامج والقنوات إلى القيم الافتراضية ويحذف settings.json."""
@@ -8854,13 +9383,25 @@ class App(PTk):
         msg += "\nوحذف ملف الإعدادات المحفوظة. هل تريد المتابعة؟"
         if not ask_yes_no(self, "استرجاع الإعدادات الافتراضية", msg):
             return
+        self._cancel_resume()
+        self._cancel_autosave()
         self.stop_all()
+        self._cancel_autosave()
         try:
             os.remove(settings_path())
         except OSError:
             pass
         self.ffmpeg.set(find_tool("ffmpeg"))
         self.ytdlp.set(find_tool("yt-dlp"))
+        try:
+            self.resume_streams.set(True)
+        except Exception:  # noqa
+            pass
+        self._apply_playlist_sidebar_width(PlaylistTab.SIDEBAR_W, refresh=False)
+        try:
+            self.playlist_sidebar_yview = 0.0
+        except Exception:  # noqa
+            pass
         try:
             self.tv.set("بث الشاشة")
         except Exception:  # noqa
@@ -8869,6 +9410,7 @@ class App(PTk):
             self._clear_manager(mgr)
         for mgr in self.managers.values():
             mgr.add()
+        self._refresh_playlist_panels()
         try:
             self.geometry(self._default_geometry)
         except Exception:  # noqa
@@ -8877,7 +9419,18 @@ class App(PTk):
         self._note("✓ تم استرجاع الإعدادات الافتراضية")
 
     def on_close(self):
-        # حفظ الإعدادات تلقائياً عند إغلاق البرنامج
+        # نمنع الحفظ التلقائي بعد هذه النقطة حتى لا تُكتب حالة «متوقف» بعد حفظ القنوات العاملة
+        self._closing = True
+        self._cancel_autosave()
+        self._cancel_resume()
+        tmr = getattr(self, "_autosave_timer", None)
+        if tmr is not None:
+            try:
+                self.after_cancel(tmr)
+            except Exception:  # noqa
+                pass
+            self._autosave_timer = None
+        # حفظ الإعدادات تلقائياً عند إغلاق البرنامج (قبل إيقاف القنوات لحفظ أيّها كان يعمل)
         try:
             self.save_settings(show_note=False)
         except Exception:  # noqa
@@ -9023,7 +9576,7 @@ def main():
     # تقليل زمن انتظار GIL (الافتراضي 5ms) كي لا تتأخر حلقة الفيديو بسبب خيط OCR
     sys.setswitchinterval(0.001)
     enable_dpi_awareness()
-    App().mainloop()
+    App(autostart=("--autostart" in sys.argv)).mainloop()
 
 
 if __name__ == "__main__":

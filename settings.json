@@ -5,13 +5,16 @@
   "ffmpeg": "ffmpeg",
   "ytdlp": "yt-dlp"
  },
- "geometry": "1534x800+-145+119",
+ "geometry": "1534x800+-38+176",
+ "resume_running": true,
+ "playlist_sidebar_width": 685,
  "pages": {
   "screen": {
-   "current": 1,
+   "current": 0,
    "channels": [
     {
      "name": "شاشة 1",
+     "running": false,
      "vars": {
       "draw_mouse": true,
       "adev": "",
@@ -23,93 +26,6 @@
       "use_window": true,
       "win_title": "44455.mp4",
       "win_hwnd": "133718"
-     },
-     "settings": {
-      "vars": {
-       "ip": "224.2.2.2",
-       "port": "1025",
-       "ttl": "16",
-       "pkt": "1316",
-       "vcodec": "libx264",
-       "res": "1280x720",
-       "fps": "20",
-       "vb": "1500",
-       "auto_rate": true,
-       "maxrate": "1500",
-       "bufsize": "3000",
-       "preset": "veryfast",
-       "tune": "zerolatency",
-       "profile": "main",
-       "gop": "40",
-       "cfr": true,
-       "keep_aspect": false,
-       "noaudio": false,
-       "acodec": "aac",
-       "ab": "128",
-       "ar": "44100",
-       "ac": "2"
-      },
-      "extra": ""
-     },
-     "extra": {
-      "overlay": {
-       "logo": {
-        "enabled": false,
-        "path": "",
-        "x": 20,
-        "y": 20,
-        "scale": 100
-       },
-       "info": {
-        "enabled": false,
-        "name": {
-         "enabled": true,
-         "x": 20,
-         "y": 20,
-         "size": 28,
-         "color": "#ffffff"
-        },
-        "next": {
-         "enabled": true,
-         "x": 20,
-         "y": 60,
-         "size": 24,
-         "color": "#ffd166"
-        },
-        "countdown": {
-         "enabled": true,
-         "x": 20,
-         "y": 100,
-         "size": 28,
-         "color": "#ff5c5c"
-        }
-       },
-       "ticker": {
-        "enabled": false,
-        "text": "",
-        "x": 0,
-        "y": 660,
-        "size": 30,
-        "color": "#ffffff",
-        "speed": 120,
-        "direction": "rtl"
-       }
-      }
-     }
-    },
-    {
-     "name": "شاشة 2",
-     "vars": {
-      "draw_mouse": true,
-      "adev": "",
-      "display": ":0.0",
-      "rx": "",
-      "ry": "",
-      "rw": "",
-      "rh": "",
-      "use_window": true,
-      "win_title": "سيرفر مجاني في 20 ثانية والـ AI Agent بتاعك يتحكم فيه - YouTube — Mozilla Firefox",
-      "win_hwnd": "526034"
      },
      "settings": {
       "vars": {
@@ -191,6 +107,7 @@
    "channels": [
     {
      "name": "رابط 1",
+     "running": false,
      "vars": {
       "url_var": "",
       "use_ytdlp": true,
@@ -280,16 +197,18 @@
    ]
   },
   "playlist": {
-   "current": 2,
+   "current": 1,
    "channels": [
     {
-     "name": "قائمة 1",
+     "name": "القناة الاولي",
+     "running": false,
      "vars": {
       "loop": true,
       "shuffle": false,
       "continuous": true,
       "realtime": true,
-      "ch_count_var": "قنوات قائمة التشغيل (7)"
+      "ch_count_var": "قنوات قائمة التشغيل (10)",
+      "active_pl_var": "القناة الاولي"
      },
      "settings": {
       "vars": {
@@ -362,18 +281,21 @@
         "direction": "rtl"
        }
       },
-      "files": [],
-      "sidebar_width": 520
+      "files": [
+       "D:/Program/Python 26/New_Test/python/App/New test/test/44455.mp4"
+      ]
      }
     },
     {
-     "name": "قائمة 2",
+     "name": "القناة الثانية",
+     "running": false,
      "vars": {
       "loop": true,
       "shuffle": false,
       "continuous": true,
       "realtime": true,
-      "ch_count_var": "قنوات قائمة التشغيل (7)"
+      "ch_count_var": "قنوات قائمة التشغيل (10)",
+      "active_pl_var": "القناة الثانية"
      },
      "settings": {
       "vars": {
@@ -446,18 +368,21 @@
         "direction": "rtl"
        }
       },
-      "files": [],
-      "sidebar_width": 520
+      "files": [
+       "D:/Program/Python 26/New_Test/python/App/New test/test/44455.mp4"
+      ]
      }
     },
     {
      "name": "قائمة 3",
+     "running": false,
      "vars": {
       "loop": true,
       "shuffle": false,
       "continuous": true,
       "realtime": true,
-      "ch_count_var": "قنوات قائمة التشغيل (7)"
+      "ch_count_var": "قنوات قائمة التشغيل (10)",
+      "active_pl_var": "قائمة 3"
      },
      "settings": {
       "vars": {
@@ -530,18 +455,22 @@
         "direction": "rtl"
        }
       },
-      "files": [],
-      "sidebar_width": 520
+      "files": [
+       "D:/Program/Python 26/New_Test/python/App/New test/test/44455.mp4",
+       "D:/Program/Python 26/New_Test/python/App/New test/test/44455.mp4"
+      ]
      }
     },
     {
      "name": "قائمة 4",
+     "running": false,
      "vars": {
       "loop": true,
       "shuffle": false,
       "continuous": true,
       "realtime": true,
-      "ch_count_var": "قنوات قائمة التشغيل (4)"
+      "ch_count_var": "قنوات قائمة التشغيل (10)",
+      "active_pl_var": "قائمة 4"
      },
      "settings": {
       "vars": {
@@ -614,18 +543,19 @@
         "direction": "rtl"
        }
       },
-      "files": [],
-      "sidebar_width": 520
+      "files": []
      }
     },
     {
      "name": "قائمة 5",
+     "running": false,
      "vars": {
       "loop": true,
       "shuffle": false,
       "continuous": true,
       "realtime": true,
-      "ch_count_var": "قنوات قائمة التشغيل (5)"
+      "ch_count_var": "قنوات قائمة التشغيل (10)",
+      "active_pl_var": "قائمة 5"
      },
      "settings": {
       "vars": {
@@ -698,18 +628,19 @@
         "direction": "rtl"
        }
       },
-      "files": [],
-      "sidebar_width": 520
+      "files": []
      }
     },
     {
      "name": "قائمة 6",
+     "running": false,
      "vars": {
       "loop": true,
       "shuffle": false,
       "continuous": true,
       "realtime": true,
-      "ch_count_var": "قنوات قائمة التشغيل (6)"
+      "ch_count_var": "قنوات قائمة التشغيل (10)",
+      "active_pl_var": "قائمة 6"
      },
      "settings": {
       "vars": {
@@ -782,18 +713,19 @@
         "direction": "rtl"
        }
       },
-      "files": [],
-      "sidebar_width": 520
+      "files": []
      }
     },
     {
      "name": "قائمة 7",
+     "running": false,
      "vars": {
       "loop": true,
       "shuffle": false,
       "continuous": true,
       "realtime": true,
-      "ch_count_var": "قنوات قائمة التشغيل (7)"
+      "ch_count_var": "قنوات قائمة التشغيل (10)",
+      "active_pl_var": "قائمة 7"
      },
      "settings": {
       "vars": {
@@ -866,8 +798,262 @@
         "direction": "rtl"
        }
       },
-      "files": [],
-      "sidebar_width": 520
+      "files": []
+     }
+    },
+    {
+     "name": "قائمة 8",
+     "running": false,
+     "vars": {
+      "loop": true,
+      "shuffle": false,
+      "continuous": true,
+      "realtime": true,
+      "ch_count_var": "قنوات قائمة التشغيل (10)",
+      "active_pl_var": "قائمة 8"
+     },
+     "settings": {
+      "vars": {
+       "ip": "224.2.2.2",
+       "port": "1035",
+       "ttl": "16",
+       "pkt": "1316",
+       "vcodec": "libx264",
+       "res": "1280x720",
+       "fps": "الأصلي",
+       "vb": "800",
+       "auto_rate": true,
+       "maxrate": "800",
+       "bufsize": "1600",
+       "preset": "veryfast",
+       "tune": "zerolatency",
+       "profile": "main",
+       "gop": "40",
+       "cfr": true,
+       "keep_aspect": true,
+       "noaudio": false,
+       "acodec": "aac",
+       "ab": "128",
+       "ar": "44100",
+       "ac": "2"
+      },
+      "extra": ""
+     },
+     "extra": {
+      "overlay": {
+       "logo": {
+        "enabled": false,
+        "path": "",
+        "x": 20,
+        "y": 20,
+        "scale": 100
+       },
+       "info": {
+        "enabled": false,
+        "name": {
+         "enabled": true,
+         "x": 20,
+         "y": 20,
+         "size": 28,
+         "color": "#ffffff"
+        },
+        "next": {
+         "enabled": true,
+         "x": 20,
+         "y": 60,
+         "size": 24,
+         "color": "#ffd166"
+        },
+        "countdown": {
+         "enabled": true,
+         "x": 20,
+         "y": 100,
+         "size": 28,
+         "color": "#ff5c5c"
+        }
+       },
+       "ticker": {
+        "enabled": false,
+        "text": "",
+        "x": 0,
+        "y": 660,
+        "size": 30,
+        "color": "#ffffff",
+        "speed": 120,
+        "direction": "rtl"
+       }
+      },
+      "files": []
+     }
+    },
+    {
+     "name": "قائمة 9",
+     "running": false,
+     "vars": {
+      "loop": true,
+      "shuffle": false,
+      "continuous": true,
+      "realtime": true,
+      "ch_count_var": "قنوات قائمة التشغيل (10)",
+      "active_pl_var": "قائمة 9"
+     },
+     "settings": {
+      "vars": {
+       "ip": "224.2.2.2",
+       "port": "1036",
+       "ttl": "16",
+       "pkt": "1316",
+       "vcodec": "libx264",
+       "res": "1280x720",
+       "fps": "الأصلي",
+       "vb": "800",
+       "auto_rate": true,
+       "maxrate": "800",
+       "bufsize": "1600",
+       "preset": "veryfast",
+       "tune": "zerolatency",
+       "profile": "main",
+       "gop": "40",
+       "cfr": true,
+       "keep_aspect": true,
+       "noaudio": false,
+       "acodec": "aac",
+       "ab": "128",
+       "ar": "44100",
+       "ac": "2"
+      },
+      "extra": ""
+     },
+     "extra": {
+      "overlay": {
+       "logo": {
+        "enabled": false,
+        "path": "",
+        "x": 20,
+        "y": 20,
+        "scale": 100
+       },
+       "info": {
+        "enabled": false,
+        "name": {
+         "enabled": true,
+         "x": 20,
+         "y": 20,
+         "size": 28,
+         "color": "#ffffff"
+        },
+        "next": {
+         "enabled": true,
+         "x": 20,
+         "y": 60,
+         "size": 24,
+         "color": "#ffd166"
+        },
+        "countdown": {
+         "enabled": true,
+         "x": 20,
+         "y": 100,
+         "size": 28,
+         "color": "#ff5c5c"
+        }
+       },
+       "ticker": {
+        "enabled": false,
+        "text": "",
+        "x": 0,
+        "y": 660,
+        "size": 30,
+        "color": "#ffffff",
+        "speed": 120,
+        "direction": "rtl"
+       }
+      },
+      "files": []
+     }
+    },
+    {
+     "name": "قائمة 10",
+     "running": false,
+     "vars": {
+      "loop": true,
+      "shuffle": false,
+      "continuous": true,
+      "realtime": true,
+      "ch_count_var": "قنوات قائمة التشغيل (10)",
+      "active_pl_var": "قائمة 10"
+     },
+     "settings": {
+      "vars": {
+       "ip": "224.2.2.2",
+       "port": "1037",
+       "ttl": "16",
+       "pkt": "1316",
+       "vcodec": "libx264",
+       "res": "1280x720",
+       "fps": "الأصلي",
+       "vb": "800",
+       "auto_rate": true,
+       "maxrate": "800",
+       "bufsize": "1600",
+       "preset": "veryfast",
+       "tune": "zerolatency",
+       "profile": "main",
+       "gop": "40",
+       "cfr": true,
+       "keep_aspect": true,
+       "noaudio": false,
+       "acodec": "aac",
+       "ab": "128",
+       "ar": "44100",
+       "ac": "2"
+      },
+      "extra": ""
+     },
+     "extra": {
+      "overlay": {
+       "logo": {
+        "enabled": false,
+        "path": "",
+        "x": 20,
+        "y": 20,
+        "scale": 100
+       },
+       "info": {
+        "enabled": false,
+        "name": {
+         "enabled": true,
+         "x": 20,
+         "y": 20,
+         "size": 28,
+         "color": "#ffffff"
+        },
+        "next": {
+         "enabled": true,
+         "x": 20,
+         "y": 60,
+         "size": 24,
+         "color": "#ffd166"
+        },
+        "countdown": {
+         "enabled": true,
+         "x": 20,
+         "y": 100,
+         "size": 28,
+         "color": "#ff5c5c"
+        }
+       },
+       "ticker": {
+        "enabled": false,
+        "text": "",
+        "x": 0,
+        "y": 660,
+        "size": 30,
+        "color": "#ffffff",
+        "speed": 120,
+        "direction": "rtl"
+       }
+      },
+      "files": []
      }
     }
    ]
@@ -877,6 +1063,7 @@
    "channels": [
     {
      "name": "تشويش 1",
+     "running": false,
      "vars": {
       "src_mode": "ملف فيديو (للتجربة)",
       "dev_index": "0",
@@ -884,7 +1071,7 @@
       "cap_w": "1920",
       "cap_h": "1080",
       "cap_fps": "0",
-      "adev": "Digital Audio Interface (USB3.0 Capture)",
+      "adev": "",
       "file_path": "D:/Program/Python 26/New_Test/python/App/New test/test/44455.mp4",
       "file_loop": true,
       "file_realtime": true,
