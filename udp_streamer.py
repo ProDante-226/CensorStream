@@ -9622,11 +9622,27 @@ def cli_install_tools(argv=None):
 
 
 def main():
-    # في نسخة exe بدون نافذة كونسول قد يكون stdout/stderr = None؛ نمنع أخطاء الطباعة
-    if sys.stdout is None:
-        sys.stdout = open(os.devnull, "w", encoding="utf-8")
-    if sys.stderr is None:
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    # في نسخة exe بدون كونسول: نكتب الأخطاء والانهيارات في crash.log بجانب البرنامج
+    if sys.stdout is None or sys.stderr is None:
+        try:
+            log = open(os.path.join(app_dir(), "crash.log"), "a", encoding="utf-8", buffering=1)
+        except OSError:
+            log = open(os.devnull, "w", encoding="utf-8")
+        sys.stdout = sys.stdout or log
+        sys.stderr = sys.stderr or log
+    try:
+        import faulthandler
+        faulthandler.enable(sys.stderr)
+    except Exception:  # noqa
+        pass
+    # تحميل torch مبكراً في الخيط الرئيسي (قبل OpenCV) لتجنب تعارض مكتبات DLL في نسخة exe
+    if getattr(sys, "frozen", False):
+        try:
+            prepare_frozen_cuda()
+            import torch  # noqa
+        except Exception:  # noqa
+            import traceback
+            traceback.print_exc()
     if "--install-tools" in sys.argv:
         cli_install_tools(sys.argv)
         return

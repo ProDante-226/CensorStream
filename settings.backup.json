@@ -1,0 +1,427 @@
+{
+ "version": 1,
+ "tab": "تشويش قناة",
+ "tools": {
+  "ffmpeg": "ffmpeg",
+  "ytdlp": "yt-dlp"
+ },
+ "geometry": "1534x800+-151+117",
+ "resume_running": true,
+ "ocr_sync": false,
+ "playlist_sidebar_width": 520,
+ "pages": {
+  "screen": {
+   "current": 0,
+   "channels": [
+    {
+     "name": "شاشة 1",
+     "running": false,
+     "vars": {
+      "draw_mouse": true,
+      "adev": "",
+      "display": ":0.0",
+      "rx": "",
+      "ry": "",
+      "rw": "",
+      "rh": "",
+      "use_window": false,
+      "win_title": "",
+      "win_hwnd": ""
+     },
+     "settings": {
+      "vars": {
+       "ip": "224.2.2.2",
+       "port": "1025",
+       "ttl": "16",
+       "pkt": "1316",
+       "vcodec": "libx264",
+       "res": "1280x720",
+       "fps": "20",
+       "vb": "1500",
+       "auto_rate": true,
+       "maxrate": "1500",
+       "bufsize": "3000",
+       "preset": "veryfast",
+       "tune": "zerolatency",
+       "profile": "main",
+       "gop": "40",
+       "cfr": true,
+       "keep_aspect": false,
+       "noaudio": false,
+       "acodec": "aac",
+       "ab": "128",
+       "ar": "44100",
+       "ac": "2"
+      },
+      "extra": ""
+     },
+     "extra": {
+      "overlay": {
+       "logo": {
+        "enabled": false,
+        "path": "",
+        "x": 20,
+        "y": 20,
+        "scale": 100
+       },
+       "info": {
+        "enabled": false,
+        "name": {
+         "enabled": true,
+         "x": 20,
+         "y": 20,
+         "size": 28,
+         "color": "#ffffff"
+        },
+        "next": {
+         "enabled": true,
+         "x": 20,
+         "y": 60,
+         "size": 24,
+         "color": "#ffd166"
+        },
+        "countdown": {
+         "enabled": true,
+         "x": 20,
+         "y": 100,
+         "size": 28,
+         "color": "#ff5c5c"
+        }
+       },
+       "ticker": {
+        "enabled": false,
+        "text": "",
+        "x": 0,
+        "y": 660,
+        "size": 30,
+        "color": "#ffffff",
+        "speed": 120,
+        "direction": "rtl"
+       }
+      }
+     }
+    }
+   ]
+  },
+  "url": {
+   "current": 0,
+   "channels": [
+    {
+     "name": "رابط 1",
+     "running": false,
+     "vars": {
+      "url_var": "",
+      "use_ytdlp": true,
+      "pipe_mode": false,
+      "ytdlp_fmt": "best[height<=720]/best",
+      "realtime": true,
+      "reconnect": true,
+      "restart": true,
+      "delay": "3",
+      "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "ytdlp_extra": "",
+      "in_extra": ""
+     },
+     "settings": {
+      "vars": {
+       "ip": "224.2.2.2",
+       "port": "1026",
+       "ttl": "16",
+       "pkt": "1316",
+       "vcodec": "libx264",
+       "res": "الأصلي",
+       "fps": "الأصلي",
+       "vb": "1500",
+       "auto_rate": true,
+       "maxrate": "1500",
+       "bufsize": "3000",
+       "preset": "veryfast",
+       "tune": "zerolatency",
+       "profile": "main",
+       "gop": "40",
+       "cfr": true,
+       "keep_aspect": true,
+       "noaudio": false,
+       "acodec": "aac",
+       "ab": "128",
+       "ar": "44100",
+       "ac": "2"
+      },
+      "extra": ""
+     },
+     "extra": {
+      "overlay": {
+       "logo": {
+        "enabled": false,
+        "path": "",
+        "x": 20,
+        "y": 20,
+        "scale": 100
+       },
+       "info": {
+        "enabled": false,
+        "name": {
+         "enabled": true,
+         "x": 20,
+         "y": 20,
+         "size": 28,
+         "color": "#ffffff"
+        },
+        "next": {
+         "enabled": true,
+         "x": 20,
+         "y": 60,
+         "size": 24,
+         "color": "#ffd166"
+        },
+        "countdown": {
+         "enabled": true,
+         "x": 20,
+         "y": 100,
+         "size": 28,
+         "color": "#ff5c5c"
+        }
+       },
+       "ticker": {
+        "enabled": false,
+        "text": "",
+        "x": 0,
+        "y": 660,
+        "size": 30,
+        "color": "#ffffff",
+        "speed": 120,
+        "direction": "rtl"
+       }
+      }
+     }
+    }
+   ]
+  },
+  "playlist": {
+   "current": 0,
+   "channels": [
+    {
+     "name": "قائمة 1",
+     "running": false,
+     "vars": {
+      "loop": true,
+      "shuffle": false,
+      "continuous": true,
+      "realtime": true,
+      "ch_count_var": "قنوات قائمة التشغيل (1)",
+      "active_pl_var": "قائمة 1"
+     },
+     "settings": {
+      "vars": {
+       "ip": "224.2.2.2",
+       "port": "1027",
+       "ttl": "16",
+       "pkt": "1316",
+       "vcodec": "libx264",
+       "res": "1280x720",
+       "fps": "الأصلي",
+       "vb": "800",
+       "auto_rate": true,
+       "maxrate": "800",
+       "bufsize": "1600",
+       "preset": "veryfast",
+       "tune": "zerolatency",
+       "profile": "main",
+       "gop": "40",
+       "cfr": true,
+       "keep_aspect": true,
+       "noaudio": false,
+       "acodec": "aac",
+       "ab": "128",
+       "ar": "44100",
+       "ac": "2"
+      },
+      "extra": ""
+     },
+     "extra": {
+      "overlay": {
+       "logo": {
+        "enabled": false,
+        "path": "",
+        "x": 20,
+        "y": 20,
+        "scale": 100
+       },
+       "info": {
+        "enabled": false,
+        "name": {
+         "enabled": true,
+         "x": 20,
+         "y": 20,
+         "size": 28,
+         "color": "#ffffff"
+        },
+        "next": {
+         "enabled": true,
+         "x": 20,
+         "y": 60,
+         "size": 24,
+         "color": "#ffd166"
+        },
+        "countdown": {
+         "enabled": true,
+         "x": 20,
+         "y": 100,
+         "size": 28,
+         "color": "#ff5c5c"
+        }
+       },
+       "ticker": {
+        "enabled": false,
+        "text": "",
+        "x": 0,
+        "y": 660,
+        "size": 30,
+        "color": "#ffffff",
+        "speed": 120,
+        "direction": "rtl"
+       }
+      },
+      "files": []
+     }
+    }
+   ]
+  },
+  "censor": {
+   "current": 0,
+   "channels": [
+    {
+     "name": "تشويش 1",
+     "running": true,
+     "vars": {
+      "src_mode": "ملف فيديو (للتجربة)",
+      "dev_index": "0",
+      "backend": "تلقائي",
+      "cap_w": "0",
+      "cap_h": "0",
+      "cap_fps": "0",
+      "adev": "",
+      "file_path": "D:/Program/Python 26/New_Test/python/App/New test/test/44455.mp4",
+      "file_loop": true,
+      "file_realtime": true,
+      "cap_fourcc": "تلقائي",
+      "audio_sync": "ساعة الحائط + تصحيح خفيف",
+      "split_audio": false,
+      "delay_sec": "4",
+      "av_trim_ms": "0",
+      "target_mode": "كود عشوائي (a-z / A-Z)",
+      "patterns": "",
+      "regex": true,
+      "code_min": "6",
+      "code_max": "16",
+      "allow_mixed": true,
+      "code_pad": "20",
+      "exclude": "",
+      "margin": "2",
+      "edge_soft": "10",
+      "glow_cut": "60",
+      "max_box_w": "700",
+      "max_box_h": "180",
+      "max_blur_boxes": "2",
+      "kernel": "51",
+      "blur_type": "GaussianBlur",
+      "passes": "2",
+      "blur_strength": "100",
+      "blur_box_scale_w": "100",
+      "blur_box_scale_h": "70",
+      "static_only": true,
+      "static_px": "16",
+      "static_need": "2",
+      "max_tilt": "8",
+      "langs": "en",
+      "ocr_every": "4",
+      "ocr_enabled": true,
+      "min_conf": "0.3",
+      "ocr_max_w": "640",
+      "gpu": true,
+      "cpu_threads": "6",
+      "save_verify": false,
+      "hold_sec": "2",
+      "priority_zone": true,
+      "prio_abs": false,
+      "prio_abs_sec": "2"
+     },
+     "settings": {
+      "vars": {
+       "ip": "224.2.2.2",
+       "port": "1028",
+       "ttl": "16",
+       "pkt": "1316",
+       "vcodec": "libx264",
+       "res": "1280x720",
+       "fps": "25",
+       "vb": "1500",
+       "auto_rate": true,
+       "maxrate": "1500",
+       "bufsize": "3000",
+       "preset": "veryfast",
+       "tune": "zerolatency",
+       "profile": "main",
+       "gop": "40",
+       "cfr": true,
+       "keep_aspect": true,
+       "noaudio": false,
+       "acodec": "aac",
+       "ab": "128",
+       "ar": "44100",
+       "ac": "2"
+      },
+      "extra": ""
+     },
+     "extra": {
+      "overlay": {
+       "logo": {
+        "enabled": false,
+        "path": "",
+        "x": 20,
+        "y": 20,
+        "scale": 100
+       },
+       "info": {
+        "enabled": false,
+        "name": {
+         "enabled": true,
+         "x": 20,
+         "y": 20,
+         "size": 28,
+         "color": "#ffffff"
+        },
+        "next": {
+         "enabled": true,
+         "x": 20,
+         "y": 60,
+         "size": 24,
+         "color": "#ffd166"
+        },
+        "countdown": {
+         "enabled": true,
+         "x": 20,
+         "y": 100,
+         "size": 28,
+         "color": "#ff5c5c"
+        }
+       },
+       "ticker": {
+        "enabled": false,
+        "text": "",
+        "x": 0,
+        "y": 660,
+        "size": 30,
+        "color": "#ffffff",
+        "speed": 120,
+        "direction": "rtl"
+       }
+      },
+      "ignore_regions": [],
+      "blur_regions": []
+     }
+    }
+   ]
+  }
+ }
+}

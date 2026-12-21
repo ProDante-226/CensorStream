@@ -1,11 +1,11 @@
 {
  "version": 1,
- "tab": "تشويش قناة",
+ "tab": "قائمة تشغيل",
  "tools": {
   "ffmpeg": "ffmpeg",
   "ytdlp": "yt-dlp"
  },
- "geometry": "1534x800+64+64",
+ "geometry": "1534x800+-9+76",
  "resume_running": true,
  "ocr_sync": false,
  "playlist_sidebar_width": 520,
@@ -292,7 +292,7 @@
    "channels": [
     {
      "name": "تشويش 1",
-     "running": false,
+     "running": true,
      "vars": {
       "src_mode": "ملف فيديو (للتجربة)",
       "dev_index": "0",
@@ -301,7 +301,7 @@
       "cap_h": "0",
       "cap_fps": "0",
       "adev": "",
-      "file_path": "D:/Program/Python 26/New_Test/python/App/New test/test/44455.mp4",
+      "file_path": "D:/Program/Python 26/New_Test/python/App/New test/test/output_4x.mp4",
       "file_loop": true,
       "file_realtime": true,
       "cap_fourcc": "تلقائي",
@@ -331,14 +331,14 @@
       "blur_box_scale_h": "70",
       "static_only": true,
       "static_px": "16",
-      "static_need": "2",
+      "static_need": "1",
       "max_tilt": "8",
       "langs": "en",
       "ocr_every": "4",
       "ocr_enabled": true,
       "min_conf": "0.3",
       "ocr_max_w": "640",
-      "gpu": false,
+      "gpu": true,
       "cpu_threads": "6",
       "save_verify": false,
       "hold_sec": "2",
