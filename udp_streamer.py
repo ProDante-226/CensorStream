@@ -1235,6 +1235,8 @@ def needs_ytdlp(url, use_ytdlp):
 _FF_VER = {}
 # ذاكرة مؤقتة لنماذج EasyOCR حتى لا يُعاد تحميلها عند كل تشغيل/إعادة تشغيل
 _OCR_READERS = {}
+# النماذج المشتركة (تزامن OCR): المفتاح -> مجموعة رموز القنوات التي تستخدم النموذج حالياً (لتحريره عند آخر قناة)
+_OCR_SHARED_USERS = {}
 _OCR_LOCK = threading.Lock()
 
 
@@ -5921,17 +5923,17 @@ class CensorTab(BaseTab):
         self.target_mode = tk.StringVar(value=self.TARGET_RANDOM)
         self.patterns = tk.StringVar()
         self.regex = tk.BooleanVar(value=True)
-        self.code_min = tk.StringVar(value="8")
+        self.code_min = tk.StringVar(value="6")
         self.code_max = tk.StringVar(value="16")
         # قبول الكود بحروف مختلطة مثل aasdasQEQ (بديله كان يرفض كل ما ليس كله كبيراً أو كله صغيراً)
         self.allow_mixed = tk.BooleanVar(value=True)
-        self.code_pad = tk.StringVar(value="0")
+        self.code_pad = tk.StringVar(value="20")
         self.exclude = tk.StringVar()
         self.margin = tk.StringVar(value="2")
         self.edge_soft = tk.StringVar(value="10")
         self.glow_cut = tk.StringVar(value="60")
-        self.max_box_w = tk.StringVar(value="0")
-        self.max_box_h = tk.StringVar(value="0")
+        self.max_box_w = tk.StringVar(value="700")
+        self.max_box_h = tk.StringVar(value="180")
         self.max_blur_boxes = tk.StringVar(value="2")
         self.kernel = tk.StringVar(value="51")
         self.blur_type = tk.StringVar(value="GaussianBlur")
@@ -5939,7 +5941,7 @@ class CensorTab(BaseTab):
         self.blur_strength = tk.StringVar(value="100")
         # نسب تصغير/تكبير صندوق التمويه حول مركزه: العرض والارتفاع كلٌّ على حدة (100 = دون تغيير)
         self.blur_box_scale_w = tk.StringVar(value="100")
-        self.blur_box_scale_h = tk.StringVar(value="100")
+        self.blur_box_scale_h = tk.StringVar(value="70")
         # شرط ثبات موضع النص على الشاشة: يمنع تمويه الكلمات المتحركة داخل المشهد
         self.static_only = tk.BooleanVar(value=True)
         self.static_px = tk.StringVar(value="16")
@@ -6002,7 +6004,9 @@ class CensorTab(BaseTab):
 
         o2 = PFrame(box, fg_color="transparent")
         o2.pack(fill="x", pady=2)
-        chk(o2, "تشغيل OCR", self.ocr_enabled).pack(side="left", padx=(8, 10))
+        self.ocr_btn = btn(o2, "إيقاف التشويش (OCR)", self._toggle_censor, "danger", width=185)
+        self.ocr_btn.pack(side="left", padx=(8, 10))
+        self._update_censor_btn()
         lbl(o2, "لغات OCR:", MUTED, 12).pack(side="left", padx=(8, 4))
         ent(o2, self.langs, 8).pack(side="left")
         lbl(o2, "تشغيل OCR كل (إطارات):", MUTED, 12).pack(side="left", padx=(12, 4))
@@ -6040,8 +6044,7 @@ class CensorTab(BaseTab):
         chk(o5, "أولوية منطقة الهدف ", self.priority_zone).pack(side="left", padx=(6, 6))
         chk(o5, "أولوية مطلقة", self.prio_abs).pack(side="left", padx=(6, 4))
         ent(o5, self.prio_abs_sec, 4).pack(side="left")
-        lbl(o5, "ث", MUTED, 12).pack(side="left", padx=(2, 6))
-        btn(o5, "تجربة OCR على صور...", self.test_images, "primary", width=170).pack(side="left", padx=10)
+        lbl(o5, "ثواني", MUTED, 12).pack(side="left", padx=(2, 6))
 
         o6 = PFrame(box, fg_color="transparent")
         o6.pack(fill="x", pady=2)
@@ -6369,7 +6372,7 @@ class CensorTab(BaseTab):
         return cfg
 
     def _collect_ocr(self, cfg):
-        """قراءة إعدادات التشويش/OCR فقط (تُستخدم أيضاً في تجربة الصور بدون ffmpeg)."""
+        """قراءة إعدادات التشويش/OCR والتحقق منها."""
         def inum(var, name, minv=0, maxv=None):
             try:
                 x = int(str(var.get()).strip())
@@ -6433,6 +6436,10 @@ class CensorTab(BaseTab):
             raise ValueError("حد الثقة يجب أن يكون بين 0 و 1")
         cfg.ocr_max_w = inum(self.ocr_max_w, "أقصى عرض للـ OCR", 0)
         cfg.ocr_flag = self._ocr_flag
+        try:
+            cfg.ocr_shared = bool(self.app.ocr_sync.get())
+        except Exception:  # noqa
+            cfg.ocr_shared = False
         cfg.gpu = self.gpu.get()
         cfg.priority_zone = bool(self.priority_zone.get())
         cfg.prio_abs = bool(self.prio_abs.get())
@@ -6515,6 +6522,25 @@ class CensorTab(BaseTab):
         except Exception:  # noqa
             pass
 
+    def _toggle_censor(self):
+        """زر تشغيل/إيقاف التشويش (OCR) — يعمل كخانة اختيار: يبدّل ocr_enabled ويرسل الإشارة لخيط المعالجة."""
+        try:
+            self.ocr_enabled.set(not bool(self.ocr_enabled.get()))
+        except Exception:  # noqa
+            pass
+
+    def _update_censor_btn(self):
+        b = getattr(self, "ocr_btn", None)
+        if b is None:
+            return
+        try:
+            if bool(self.ocr_enabled.get()):
+                b.configure(text="إيقاف التشويش (OCR)", fg_color=RED, hover_color=RED_H)
+            else:
+                b.configure(text="تشغيل التشويش (OCR)", fg_color=GREEN, hover_color=GREEN_H)
+        except Exception:  # noqa
+            pass
+
     def _on_ocr_toggle(self, *_):
         try:
             on = bool(self.ocr_enabled.get())
@@ -6524,18 +6550,75 @@ class CensorTab(BaseTab):
             self._ocr_flag.set()
         else:
             self._ocr_flag.clear()
+        self._update_censor_btn()
         try:
-            self.q.put(("log", "OCR: يعمل" if on else "OCR: متوقف (لا قراءة ولا تمويه تلقائي، وتبقى مناطق التمويه الثابتة)"))
+            self.q.put(("log", "التشويش/OCR: يعمل" if on else
+                               "التشويش/OCR: متوقف (لا قراءة OCR ولا تمويه تلقائي؛ استهلاك موارد أقل، وتبقى مناطق التمويه الثابتة)"))
         except Exception:  # noqa
             pass
 
-    def _make_reader(self, easyocr, cfg):
-        """يعيد (reader, lock) مع تخزين النموذج مؤقتاً لإعادة استخدامه دون تحميل بطيء."""
-        key = (tuple(cfg.langs), bool(cfg.gpu))
+    @staticmethod
+    def _trim_ocr_memory():
+        """يساعد على تحرير ذاكرة نموذج OCR بعد إزالته من الذاكرة (بما فيها ذاكرة GPU المخزنة)."""
+        try:
+            import gc
+            gc.collect()
+        except Exception:  # noqa
+            pass
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:  # noqa
+            pass
+
+    def _release_reader(self, cfg, token=None):
+        """يحرّر نموذج OCR الخاص بالقناة (أو يلغي استخدامها للنموذج المشترك).
+        النموذج المشترك لا يُحرَّر إلا عندما لا تبقى أي قناة أخرى تستخدمه."""
+        shared = bool(getattr(cfg, "ocr_shared", False))
+        base_key = (tuple(getattr(cfg, "langs", ()) or ()), bool(getattr(cfg, "gpu", False)))
+        token = token if token is not None else getattr(cfg, "ocr_token", id(self))
+        freed = False
         with _OCR_LOCK:
-            cached = _OCR_READERS.get(key)
+            if shared:
+                users = _OCR_SHARED_USERS.get(base_key)
+                if users is not None:
+                    users.discard(token)
+                    if not users:
+                        _OCR_SHARED_USERS.pop(base_key, None)
+                        if _OCR_READERS.pop(base_key, None) is not None:
+                            freed = True
+            else:
+                cache = getattr(self, "_ocr_cache", None)
+                if cache and cache.pop(base_key + (token,), None) is not None:
+                    freed = True
+        if freed:
+            self._trim_ocr_memory()
+        return freed
+
+    def _make_reader(self, easyocr, cfg):
+        """يعيد (reader, lock) مع تخزين النموذج مؤقتاً لإعادة استخدامه دون تحميل بطيء.
+        عند إيقاف «تزامن OCR» (الافتراضي): لكل قناة نموذجها المستقل المخزَّن في القناة نفسها (يُحرَّر عند إيقاف OCR/القناة).
+        وعند تفعيل التزامن: نموذج عالمي واحد مشترك لكل القنوات بنفس اللغات وGPU/CPU، يُحرَّر عند إيقاف OCR في آخر قناة تستخدمه."""
+        shared = bool(getattr(cfg, "ocr_shared", False))
+        base_key = (tuple(cfg.langs), bool(cfg.gpu))
+        token = getattr(cfg, "ocr_token", None) or id(self)
+        if shared:
+            cache = _OCR_READERS
+            key = base_key
+        else:
+            cache = getattr(self, "_ocr_cache", None)
+            if cache is None:
+                cache = {}
+                self._ocr_cache = cache
+            key = base_key + (token,)
+        with _OCR_LOCK:
+            if shared:
+                _OCR_SHARED_USERS.setdefault(base_key, set()).add(token)
+            cached = cache.get(key)
             if cached is not None:
-                self.q.put(("log", "استخدام نموذج EasyOCR المحمّل مسبقاً (بدون إعادة تحميل)"))
+                self.q.put(("log", "استخدام نموذج EasyOCR المحمّل مسبقاً (بدون إعادة تحميل"
+                                   + (" - مشترك بين القنوات)" if shared else " - خاص بهذه القناة)")))
                 if not cfg.gpu:
                     self._tune_cpu_threads(cfg)
                 return cached
@@ -6561,7 +6644,8 @@ class CensorTab(BaseTab):
                 except Exception as e:  # noqa
                     self.q.put(("log", f"تعذر فحص CUDA ({e})؛ سيتم استخدام CPU"))
                     use_gpu = False
-            self.q.put(("log", f"جاري تحميل EasyOCR (اللغات: {', '.join(cfg.langs)}، GPU: "
+            self.q.put(("log", f"جاري تحميل EasyOCR {'(نموذج مشترك)' if shared else '(نموذج خاص بهذه القناة)'} "
+                               f"(اللغات: {', '.join(cfg.langs)}، GPU: "
                                f"{'نعم' if use_gpu else 'لا'})... أول تشغيل قد ينزّل النماذج"))
             if not use_gpu:
                 self._tune_cpu_threads(cfg)
@@ -6575,7 +6659,7 @@ class CensorTab(BaseTab):
                 else:
                     raise
             entry = (reader, threading.Lock())
-            _OCR_READERS[key] = entry
+            cache[key] = entry
             return entry
 
     def _is_excluded(self, cfg, text):
@@ -7180,7 +7264,7 @@ class CensorTab(BaseTab):
         ema = 0.0
         last_tune = 0.0
         while not stop_ev.is_set():
-            if not evt.wait(0.15):
+            if not evt.wait(0.2):
                 continue
             evt.clear()
             with lock:
@@ -7188,8 +7272,24 @@ class CensorTab(BaseTab):
                 st["pending"] = None
                 if job is None:
                     continue
+                flag = getattr(cfg, "ocr_flag", None)
+                if flag is not None and not flag.is_set():
+                    st["busy"] = False
+                    continue
                 st["busy"] = True
                 trig = st.get("trig_frame")
+            if reader is None:
+                # التحميل المتأخر: بدأ البث والتشويش متوقف، ثم فُعّل من الزر أثناء العمل
+                try:
+                    import easyocr
+                    reader, ocr_lock = self._make_reader(easyocr, cfg)
+                    cfg.ocr_lock = ocr_lock
+                except Exception as e:  # noqa
+                    self.q.put(("log", f"تعذر تحميل EasyOCR عند تشغيل التشويش: {e}"))
+                    with lock:
+                        st["busy"] = False
+                        st["load_failed"] = True
+                    continue
             if cur_w is None:
                 w0 = int(job.shape[1])
                 hi = min(w0, conf_max) if conf_max > 0 else w0
@@ -7701,17 +7801,23 @@ class CensorTab(BaseTab):
                                    f"{'، تصغير إلى ' + str(ow) + 'x' + str(oh) if (ow, oh) != (w, h) else ''})  "
                                    f"OCR كل {cfg.ocr_every} إطار  |  بقاء التمويه {cfg.hold_sec:g}ث"))
 
-            # OCR أولي متزامن على أول إطار حتى يبدأ البث/التسجيل مشوّشاً من أول لحظة
-            self.q.put(("log", "OCR أولي على أول إطار... (على المعالج قد يستغرق ثانية)"))
+            # OCR أولي متزامن على أول إطار حتى يبدأ البث مشوّشاً من أول لحظة (يُتخطّى تماماً إذا كان التشويش متوقفاً)
+            ocr_on = cfg.ocr_flag.is_set() if getattr(cfg, "ocr_flag", None) is not None else True
             t0 = time.monotonic()
-            details = self._detect_details(cv2, reader, cfg, frame)
-            first_ms = (time.monotonic() - t0) * 1000.0
-            tracks0 = self._build_tracks(cv2, frame, details, hit=0, cfg=cfg, confirm=True)
-            texts0 = [t["text"] for t in tracks0]
-            if tracks0:
-                self.q.put(("log", f"OCR أولي ({first_ms:.0f}ms): تشويش {len(texts0)} نص ← {', '.join(texts0[:6])}"))
+            if ocr_on and reader is not None:
+                self.q.put(("log", "OCR أولي على أول إطار... (على المعالج قد يستغرق ثانية)"))
+                details = self._detect_details(cv2, reader, cfg, frame)
+                first_ms = (time.monotonic() - t0) * 1000.0
+                tracks0 = self._build_tracks(cv2, frame, details, hit=0, cfg=cfg, confirm=True)
+                texts0 = [t["text"] for t in tracks0]
+                if tracks0:
+                    self.q.put(("log", f"OCR أولي ({first_ms:.0f}ms): تشويش {len(texts0)} نص ← {', '.join(texts0[:6])}"))
+                else:
+                    self.q.put(("log", f"OCR أولي ({first_ms:.0f}ms): لا توجد نصوص مطابقة حالياً"))
             else:
-                self.q.put(("log", f"OCR أولي ({first_ms:.0f}ms): لا توجد نصوص مطابقة حالياً"))
+                tracks0 = []
+                texts0 = []
+                first_ms = 0.0
 
             if cfg.mode == self.MODE_CAPTURE and not cfg.s.noaudio and not cfg.adev:
                 self.q.put(("log", "تنبيه: خانة «جهاز الصوت» فارغة، لذلك سيُبث الفيديو بدون صوت. "
@@ -7759,7 +7865,7 @@ class CensorTab(BaseTab):
 
             # حالة مشتركة بين الحلقة الرئيسية وخيط OCR الخلفي
             st = {"matched": texts0, "pending": None, "busy": False, "incoming": None,
-                  "jobs": 0, "ocr_ms": first_ms, "period": 0.0, "ocr_w": 0}
+                  "jobs": 0, "ocr_ms": first_ms, "period": 0.0, "ocr_w": 0, "load_failed": False}
             lock = threading.Lock()
             ocr_evt = threading.Event()
             ocr_stop = threading.Event()
@@ -7770,6 +7876,7 @@ class CensorTab(BaseTab):
 
             tracks = list(tracks0)  # مناطق التمويه الحية (تُتتبَّع إطاراً بإطار وتنتهي بعد مدة الاحتفاظ)
             cur = frame
+            prev_ocr_on = ocr_on
             last_seq = 1
             frame_idx = 0
             last_submit = 0
@@ -7860,7 +7967,10 @@ class CensorTab(BaseTab):
                 # جدولة OCR في الخلفية: كلما انتهى العامل وكان مرّ ما لا يقل عن N إطارات
                 with lock:
                     ocr_on = cfg.ocr_flag.is_set() if getattr(cfg, "ocr_flag", None) is not None else True
-                    if (ocr_on and frame_idx > 0 and st["pending"] is None and not st["busy"]
+                    if ocr_on and not prev_ocr_on:
+                        st["load_failed"] = False  # إعادة المحاولة عند إعادة التشغيل من الزر
+                    if (ocr_on and not st.get("load_failed") and frame_idx > 0
+                            and st["pending"] is None and not st["busy"]
                             and frame_idx - last_submit >= cfg.ocr_every):
                         st["pending"] = f.copy()
                         st["trig_frame"] = frame_idx
@@ -7873,10 +7983,12 @@ class CensorTab(BaseTab):
                     ocr_period = st.get("period", 0.0)
                     ocr_w = st.get("ocr_w", 0)
 
+                prev_ocr_on = ocr_on
                 if not ocr_on:
-                    # OCR متوقف: لا نتائج جديدة ولا تمويه تلقائي متبقٍّ؛ فقط المناطق الثابتة
+                    # OCR متوقف: لا نتائج جديدة ولا تمويه تلقائي متبقٍّ ولا إطارات معلّقة (توفير للموارد)؛ فقط المناطق الثابتة
                     incoming = None
-                    st["pending"] = None
+                    with lock:
+                        st["pending"] = None
                     if tracks:
                         tracks = []
                 if incoming is not None:
@@ -8067,112 +8179,30 @@ class CensorTab(BaseTab):
                 pass
             _win_timer(False)
 
-    # ---- تجربة OCR على صور
-    def test_images(self):
-        """يجرّب إعدادات OCR/التمويه الحالية على صور: يعرض نصوص OCR الخام في السجل ويحفظ صوراً مموّهة."""
-        try:
-            import cv2  # noqa
-            import numpy  # noqa
-        except ImportError:
-            show_msg(self, "تجربة OCR", "تحتاج مكتبتي OpenCV و numpy: pip install opencv-python")
-            return
-        if not has_module("easyocr"):
-            show_msg(self, "تجربة OCR", "مكتبة easyocr غير مثبتة: pip install easyocr")
-            return
-        paths = filedialog.askopenfilenames(
-            title="اختر صوراً للتجربة",
-            filetypes=[("صور", "*.png *.jpg *.jpeg *.bmp *.webp"), ("كل الملفات", "*.*")])
-        if not paths:
-            return
-        cfg = SimpleNamespace()
-        try:
-            self._collect_ocr(cfg)
-        except ValueError as e:
-            show_msg(self, "خطأ", str(e))
-            return
-        self.q.put(("log", f"تجربة OCR على {len(paths)} صورة بالإعدادات الحالية..."))
-        threading.Thread(target=self._test_images_job, args=(cfg, list(paths)), daemon=True).start()
-
-    def _test_images_job(self, cfg, paths):
-        try:
-            import cv2
-            import numpy as np
-            import easyocr
-            reader, ocr_lock = self._make_reader(easyocr, cfg)
-        except Exception as e:  # noqa
-            self.q.put(("log", f"تعذر تجهيز EasyOCR: {e}"))
-            return
-        cfg.ocr_lock = ocr_lock
-        out_dir = os.path.join(app_dir(), "ocr_test_out")
-        try:
-            os.makedirs(out_dir, exist_ok=True)
-        except OSError as e:
-            self.q.put(("log", f"تعذر إنشاء مجلد النتائج: {e}"))
-            return
-        for pth in paths:
-            name = os.path.basename(pth)
-            try:
-                data = np.fromfile(pth, dtype=np.uint8)
-                img = cv2.imdecode(data, cv2.IMREAD_COLOR)
-            except Exception:  # noqa
-                img = None
-            if img is None:
-                self.q.put(("log", f"[{name}] تعذر قراءة الصورة"))
-                continue
-            h, w = img.shape[:2]
-            raw = []
-            t0 = time.monotonic()
-            details = self._detect_details(cv2, reader, cfg, img, raw_out=raw)
-            ms = (time.monotonic() - t0) * 1000.0
-            self.q.put(("log", f"[{name}] {w}x{h} | OCR {ms:.0f}ms | نصوص خام: {len(raw)} | مطابقة للهدف: {len(details)}"))
-            for it in raw:
-                self.q.put(("log", f"    خام: '{it['text']}'  ثقة {it['conf']:.2f}"))
-            for d in details:
-                self.q.put(("log", f"    ⇒ تشويش: '{d[2]}'  ثقة {d[3]:.2f}"))
-            if not details:
-                self.q.put(("log", "    لم يُطابق أي نص: راجع النصوص الخام أعلاه (طول الكود/حد الثقة/وضع الهدف)"))
-            mx = int(getattr(cfg, "max_boxes", 0) or 0)
-            if mx > 0 and len(details) > mx:
-                self.q.put(("log", f"    تجاهل {len(details) - mx} مربع زائد (الحد الأقصى {mx}؛ الأعلى ثقة هو المعتمد)"))
-                details = sorted(details, key=lambda d: -d[3])[:mx]
-            boxes = [d[0] for d in details]
-            for r in (getattr(cfg, "blur_regions", None) or []):
-                try:
-                    bx1 = int(round(min(float(r[0]), float(r[2])) * w))
-                    by1 = int(round(min(float(r[1]), float(r[3])) * h))
-                    bx2 = int(round(max(float(r[0]), float(r[2])) * w))
-                    by2 = int(round(max(float(r[1]), float(r[3])) * h))
-                except Exception:  # noqa
-                    continue
-                if bx2 - bx1 >= 2 and by2 - by1 >= 2:
-                    boxes.append((max(0, bx1), max(0, by1), min(w, bx2), min(h, by2)))
-            if getattr(cfg, "blur_regions", None):
-                self.q.put(("log", f"    + مناطق تمويه ثابتة: {len(cfg.blur_regions)}"))
-            out = self._apply_blur(cv2, cfg, img.copy(), boxes)
-            stem = os.path.splitext(name)[0]
-            outp = os.path.join(out_dir, f"{stem}_blur.png")
-            try:
-                ok, buf = cv2.imencode(".png", out)
-                if ok:
-                    buf.tofile(outp)
-                    self.q.put(("log", f"    حُفظت: {outp}"))
-            except Exception as e:  # noqa
-                self.q.put(("log", f"    تعذر حفظ الصورة: {e}"))
-        self.q.put(("log", "انتهت التجربة."))
-
     def run_job(self, cfg):
         try:
             import cv2
-            import easyocr
         except ImportError as e:
             self.q.put(("log", f"مكتبة ناقصة: {e}\nثبّت المتطلبات بالأمر: pip install opencv-python easyocr"))
             return
-        try:
-            reader, ocr_lock = self._make_reader(easyocr, cfg)
-        except Exception as e:  # noqa
-            self.q.put(("log", f"تعذر تحميل EasyOCR: {e}"))
-            return
-        cfg.ocr_lock = ocr_lock
+        ocr_on = cfg.ocr_flag.is_set() if getattr(cfg, "ocr_flag", None) is not None else True
+        reader = None
+        cfg.ocr_lock = threading.Lock()
+        if ocr_on:
+            try:
+                import easyocr
+            except ImportError as e:
+                self.q.put(("log", f"مكتبة ناقصة: {e}\nثبّت المتطلبات بالأمر: pip install opencv-python easyocr"))
+                return
+            try:
+                reader, ocr_lock = self._make_reader(easyocr, cfg)
+            except Exception as e:  # noqa
+                self.q.put(("log", f"تعذر تحميل EasyOCR: {e}"))
+                return
+            cfg.ocr_lock = ocr_lock
+        else:
+            self.q.put(("log", "التشويش/OCR متوقف: بدء البث بدون تحميل EasyOCR (استهلاك موارد أقل). "
+                               "يمكن تشغيل التشويش أثناء البث من زر «تشغيل التشويش (OCR)»."))
         if cfg.target_mode == self.TARGET_RANDOM:
             goal = f"كود عشوائي (a-z / A-Z) بطول {cfg.code_min}-{cfg.code_max}"
         elif cfg.target_mode == self.TARGET_RANDOM_MIX:
@@ -8183,12 +8213,17 @@ class CensorTab(BaseTab):
             goal = "كل النصوص المكتشفة"
         n_ign = len(getattr(cfg, "ignore_regions", None) or [])
         n_blur = len(getattr(cfg, "blur_regions", None) or [])
-        self.q.put(("log", f"EasyOCR جاهز (لغات: {', '.join(cfg.langs)}) | الهدف: {goal} "
-                           f"| التمويه: {cfg.blur_type} kernel={cfg.kernel} x{cfg.passes} | هامش={cfg.margin}px "
-                           f"| نعومة الحواف={getattr(cfg, 'edge_soft', '-')}px | تخفيف التوهج={getattr(cfg, 'glow_cut', '-')}% "
-                           f"| OCR كل {cfg.ocr_every} إطار حتى عرض {cfg.ocr_max_w}px"
-                           + (f" | مناطق تجاهل: {n_ign}" if n_ign else "")
-                           + (f" | مناطق تمويه ثابتة: {n_blur}" if n_blur else "")))
+        if ocr_on:
+            self.q.put(("log", f"EasyOCR جاهز (لغات: {', '.join(cfg.langs)}) | الهدف: {goal} "
+                               f"| التمويه: {cfg.blur_type} kernel={cfg.kernel} x{cfg.passes} | هامش={cfg.margin}px "
+                               f"| نعومة الحواف={getattr(cfg, 'edge_soft', '-')}px | تخفيف التوهج={getattr(cfg, 'glow_cut', '-')}% "
+                               f"| OCR كل {cfg.ocr_every} إطار حتى عرض {cfg.ocr_max_w}px"
+                               + (f" | مناطق تجاهل: {n_ign}" if n_ign else "")
+                               + (f" | مناطق تمويه ثابتة: {n_blur}" if n_blur else "")))
+        else:
+            self.q.put(("log", "وضع التشغيل: بدون OCR/تشويش تلقائي"
+                               + (f" | مناطق تمويه ثابتة: {n_blur}" if n_blur else "")
+                               + " | يمكن تشغيله أثناء البث من الزر"))
 
         fails = 0
         while not self.stop_event.is_set():
@@ -8710,6 +8745,8 @@ class App(PTk):
         # خيارات التشغيل التلقائي: استئناف القنوات التي كانت تعمل عند فتح البرنامج، والتشغيل مع ويندوز
         self.resume_streams = tk.BooleanVar(value=True)
         self.startup_var = tk.BooleanVar(value=startup_enabled())
+        # تزامن OCR: False (الافتراضي) = نموذج OCR منفصل لكل قناة، True = نموذج واحد مشترك للكل
+        self.ocr_sync = tk.BooleanVar(value=False)
         self._closing = False
         self._autosave_job = None
         self._autosave_timer = None
@@ -8805,6 +8842,8 @@ class App(PTk):
                               variable=self.resume_streams, command=self._on_resume_toggle)
         m_run.add_checkbutton(label="تشغيل البرنامج تلقائياً مع بدء تشغيل ويندوز",
                               variable=self.startup_var, command=self._on_startup_toggle)
+        m_run.add_checkbutton(label="تزامن OCR: نموذج واحد مشترك لكل القنوات (بدلاً من نموذج لكل قناة)",
+                              variable=self.ocr_sync, command=self._on_ocr_sync_toggle)
         m_run.add_separator()
         m_run.add_command(label="حفظ الإعدادات الآن", command=lambda: self.save_settings(show_note=True))
         m_run.add_command(label="استيراد الإعدادات من ملف...", command=self.import_settings)
@@ -8839,6 +8878,13 @@ class App(PTk):
             self._note("✓ سيتم استئناف القنوات التي كانت تعمل عند فتح البرنامج")
         else:
             self._note("تم تعطيل استئناف القنوات تلقائياً عند فتح البرنامج")
+        self.schedule_autosave(100)
+
+    def _on_ocr_sync_toggle(self):
+        if self.ocr_sync.get():
+            self._note("✓ تزامن OCR مفعّل: نموذج واحد مشترك لكل القنوات (قراءة متتابعة) — يُطبَّق على القنوات التي تبدأ بعد التغيير")
+        else:
+            self._note("تزامن OCR متوقف: نموذج OCR منفصل لكل قناة (لا تؤثر قناة على الأخرى) — يُطبَّق على القنوات التي تبدأ بعد التغيير")
         self.schedule_autosave(100)
 
     def _on_startup_toggle(self):
@@ -9133,6 +9179,7 @@ class App(PTk):
             "tools": {"ffmpeg": self.ffmpeg.get().strip(), "ytdlp": self.ytdlp.get().strip()},
             "geometry": self.geometry(),
             "resume_running": bool(self.resume_streams.get()),
+            "ocr_sync": bool(self.ocr_sync.get()),
             "playlist_sidebar_width": int(getattr(self, "playlist_sidebar_width", PlaylistTab.SIDEBAR_W)),
             "pages": pages,
         }
@@ -9269,6 +9316,17 @@ class App(PTk):
                 self.resume_streams.set(bool(data.get("resume_running")))
             except Exception:  # noqa
                 pass
+        # خيار تزامن OCR: نموذج واحد مشترك لكل القنوات أو نموذج منفصل لكل قناة
+        if "ocr_sync" in data:
+            try:
+                self.ocr_sync.set(bool(data.get("ocr_sync")))
+            except Exception:  # noqa
+                pass
+        elif reset_missing:
+            try:
+                self.ocr_sync.set(False)
+            except Exception:  # noqa
+                pass
 
         # الأدوات
         tools = data.get("tools") or {}
@@ -9395,6 +9453,10 @@ class App(PTk):
         self.ytdlp.set(find_tool("yt-dlp"))
         try:
             self.resume_streams.set(True)
+        except Exception:  # noqa
+            pass
+        try:
+            self.ocr_sync.set(False)
         except Exception:  # noqa
             pass
         self._apply_playlist_sidebar_width(PlaylistTab.SIDEBAR_W, refresh=False)
